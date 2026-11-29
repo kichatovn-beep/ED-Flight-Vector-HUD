@@ -25,6 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
 
 APP_NAME = "ED Flight Vector HUD"
+APP_VERSION = "0.3-DIAGNOSTICS"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -35,6 +36,14 @@ else:
     APP_DIR = RESOURCE_DIR
 DEFAULT_OFFSETS = RESOURCE_DIR / "offsets_odyssey.json"
 SETTINGS_FILE = APP_DIR / "settings.json"
+DEBUG_FILE = APP_DIR / "telemetry_debug.txt"
+
+def write_debug_report(lines: list[str]):
+    """Overwrite a compact diagnostic report beside the EXE; never write to the game."""
+    try:
+        DEBUG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
 
 DEFAULT_SETTINGS = {
     "display_range": 500.0,
@@ -136,6 +145,12 @@ class WindowsMemorySource:
         self.pid = None
         self.module_base = None
         self.last_scan = 0.0
+        self.last_values: dict[str, float] = {}
+        self.last_trace: dict[str, list[str]] = {}
+        self.connection_status = "Поиск процесса EliteDangerous64.exe"
+        self.last_error = ""
+        self.last_pid = None
+        self.last_module_base = None
 
     def _configure_api(self):
         k = self.kernel32
@@ -227,15 +242,23 @@ class WindowsMemorySource:
         self.close()
         pid = self._find_pid()
         if not pid:
+            self.connection_status = "ОЖИДАНИЕ • процесс игры не найден"
             return False
         base = self._find_module_base(pid)
         if not base:
+            err = ctypes.get_last_error()
+            self.connection_status = f"ОШИБКА • модуль игры не найден ({err})"
             return False
         handle = self.kernel32.OpenProcess(self.PROCESS_QUERY_INFORMATION | self.PROCESS_VM_READ,
                                            False, pid)
         if not handle:
+            err = ctypes.get_last_error()
+            self.connection_status = f"ОШИБКА • OpenProcess WinError {err}"
             return False
         self.pid, self.module_base, self.handle = pid, base, handle
+        self.last_pid, self.last_module_base = pid, base
+        self.connection_status = f"ПОДКЛЮЧЕНО • PID {pid}"
+        self.last_error = ""
         return True
 
     def _read(self, address: int, size: int) -> bytes:
@@ -246,7 +269,11 @@ class WindowsMemorySource:
         ok = self.kernel32.ReadProcessMemory(self.handle, ctypes.c_void_p(address), buf,
                                              size, ctypes.byref(read))
         if not ok or read.value != size:
-            raise RuntimeError("Не удалось прочитать телеметрию из памяти игры")
+            err = ctypes.get_last_error()
+            raise RuntimeError(
+                f"ReadProcessMemory: адрес 0x{address:X}, нужно {size} байт, "
+                f"получено {read.value}; WinError {err}"
+            )
         return buf.raw
 
     def _read_float(self, address: int) -> float:
@@ -255,31 +282,64 @@ class WindowsMemorySource:
     def _read_pointer(self, address: int) -> int:
         return struct.unpack("<Q", self._read(address, 8))[0]
 
-    def _read_chain(self, chain: list[int]) -> float:
-        # Wagnard XML layout: Offset_0 is relative to the module.
-        # Dereference for every intermediate offset, then ADD the final
-        # offset to the last pointer and read the float there. The final
-        # offset is a field displacement, not another pointer level.
+    def _read_chain(self, chain: list[int], field_name: str = "?") -> float:
+        # Wagnard XML uses a normal multi-level pointer chain:
+        # module_base + Offset_0, then dereference and add each following offset.
+        # The final offset is also preceded by a dereference; it is the field offset
+        # only after the pointer at the previous level has been read.
         if len(chain) < 2:
-            raise ValueError("Цепочка указателей должна содержать минимум два смещения")
+            raise ValueError(f"{field_name}: цепочка должна содержать минимум два смещения")
         address = self.module_base + chain[0]
-        for offset in chain[1:-1]:
-            pointer = self._read_pointer(address)
-            if pointer < 0x10000 or pointer > 0x00007FFFFFFFFFFF:
-                raise RuntimeError("Цепочка указателей невалидна — проверьте offsets")
-            address = pointer + offset
-        final_address = address + chain[-1]
-        value = self._read_float(final_address)
-        if not math.isfinite(value):
-            raise RuntimeError("Получено некорректное значение телеметрии")
-        return float(value)
+        trace = [f"{field_name}: base+{chain[0]:X} = 0x{address:X}"]
+        try:
+            for index, offset in enumerate(chain[1:], start=1):
+                pointer = self._read_pointer(address)
+                if pointer < 0x10000 or pointer > 0x00007FFFFFFFFFFF:
+                    raise RuntimeError(
+                        f"{field_name}: невалидный указатель на шаге {index}; "
+                        f"чтение из 0x{address:X} дало 0x{pointer:X}"
+                    )
+                next_address = pointer + offset
+                trace.append(
+                    f"step {index}: [0x{address:X}] -> 0x{pointer:X} + {offset:X} = 0x{next_address:X}"
+                )
+                address = next_address
+            value = self._read_float(address)
+            if not math.isfinite(value):
+                raise RuntimeError(f"{field_name}: NaN/Inf по адресу 0x{address:X}")
+            trace.append(f"float @ 0x{address:X} = {value:.8g}")
+            self.last_trace[field_name] = trace
+            self.last_values[field_name] = float(value)
+            return float(value)
+        except Exception as exc:
+            trace.append(f"ERROR: {exc}")
+            self.last_trace[field_name] = trace
+            self.last_error = str(exc)
+            raise
+
+    def diagnostics(self) -> list[str]:
+        lines = [
+            f"ED Flight Vector HUD {APP_VERSION}",
+            f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Process PID: {self.pid if self.pid is not None else self.last_pid}",
+            f"Module base: {('0x%X' % (self.module_base or self.last_module_base)) if (self.module_base or self.last_module_base) else 'not found'}",
+            "Offsets: " + json.dumps(self.offsets, ensure_ascii=False),
+            f"Connection: {self.connection_status}",
+            f"Last error: {self.last_error or 'none'}",
+            "Raw values (read directly from process memory):",
+        ]
+        for name in ("Speed", "Sway", "Heave", "Surge", "Pitch", "Roll", "Yaw"):
+            value = self.last_values.get(name)
+            lines.append(f"  {name}: {value!r}")
+            lines.extend(f"    {item}" for item in self.last_trace.get(name, []))
+        return lines
 
     def read_sample(self) -> TelemetrySample | None:
         if not self.handle:
             if not self._connect():
                 return None
         try:
-            values = {name: self._read_chain(chain) for name, chain in self.offsets.items()}
+            values = {name: self._read_chain(chain, name) for name, chain in self.offsets.items()}
             # Basic sanity guard against stale/wrong pointer chains.
             if values["Speed"] < 0 or values["Speed"] > 1.0e12:
                 raise RuntimeError("Неправдоподобное значение скорости — проверь offsets")
@@ -292,7 +352,8 @@ class WindowsMemorySource:
                 pitch=values["Pitch"], roll=values["Roll"], yaw=values["Yaw"],
                 timestamp=time.monotonic(),
             )
-        except Exception:
+        except Exception as exc:
+            self.last_error = str(exc)
             self.close()
             raise
 
@@ -384,6 +445,7 @@ class TelemetryWorker(threading.Thread):
         self.offsets = offsets
         self.error_text = "Ожидание EliteDangerous64.exe"
         self.zero_since = None
+        self.last_debug_write = 0.0
 
     def set_offsets(self, offsets):
         self.offsets = offsets
@@ -437,23 +499,31 @@ class TelemetryWorker(threading.Thread):
                                               (sample.speed, sample.sway, sample.heave, sample.surge))
                         if has_motion_data:
                             self.zero_since = None
-                            self.error_text = "LIVE • телеметрия активна"
+                            self.error_text = "LIVE • v0.3 RAW OK"
                         else:
                             if self.zero_since is None:
                                 self.zero_since = tick
-                            if tick - self.zero_since >= 2.0:
-                                self.error_text = "LIVE • показания 0 — проверьте движение"
-                            else:
-                                self.error_text = "LIVE • чтение памяти"
+                            self.error_text = "LIVE • v0.3 RAW ZERO" if tick - self.zero_since >= 2.0 else "LIVE • v0.3 reading"
                         self._put_latest((sample, self.error_text))
                     else:
-                        self.error_text = "Ожидание EliteDangerous64.exe"
+                        self.error_text = self.source.connection_status
                         self._put_latest((None, self.error_text))
                 except Exception as exc:
-                    self.error_text = str(exc)
+                    self.error_text = f"READ ERR • {exc}"
                     self._put_latest((None, self.error_text))
+                if tick - self.last_debug_write >= 1.0:
+                    write_debug_report(self.source.diagnostics())
+                    self.last_debug_write = tick
             else:
                 self._put_latest((None, self.error_text))
+            if not self.demo and self.source is None and tick - self.last_debug_write >= 1.0:
+                write_debug_report([
+                    f"ED Flight Vector HUD {APP_VERSION}",
+                    f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                    f"Status: {self.error_text}",
+                    "Memory source could not be initialized; see status above.",
+                ])
+                self.last_debug_write = tick
             elapsed = time.monotonic() - tick
             self.stop_event.wait(max(0.002, (1.0 / self.poll_hz) - elapsed))
 
@@ -500,7 +570,7 @@ class FlightVectorHUD:
         self.canvas.pack(fill="both", expand=True)
         self.latest_sample = None
         self.latest_vector = {"speed": 0.0, "surge": 0.0, "sway": 0.0, "heave": 0.0}
-        self.status = "DEMO" if demo else "ОЖИДАНИЕ ИГРЫ"
+        self.status = "DEMO v0.3" if demo else "ОЖИДАНИЕ ИГРЫ • v0.3"
         self.click_through = bool(self.settings.get("click_through", True))
         self.drag_origin = None
         self.hotkey_thread = None
@@ -700,7 +770,7 @@ class FlightVectorHUD:
         c.delete("all")
         c.create_rectangle(0, 0, 840, 385, fill=self.BG, outline=self.PANEL_EDGE, width=1)
         c.create_rectangle(0, 0, 840, 42, fill="#0b1a2a", outline="")
-        self._draw_text(16, 13, "ED  /  FLIGHT VECTOR", self.TEXT, 11, "w", "bold")
+        self._draw_text(16, 13, "ED  /  FLIGHT VECTOR  •  v0.3", self.TEXT, 11, "w", "bold")
         self._draw_text(16, 30, "LOCAL SHIP AXES  •  ESTIMATED VELOCITY", self.MUTED, 7, "w")
 
         speed = self.latest_vector.get("speed", 0.0)
