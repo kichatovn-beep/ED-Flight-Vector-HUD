@@ -10,6 +10,7 @@ This is an estimate, not an official velocity vector from Frontier.
 from __future__ import annotations
 
 import ctypes
+import csv
 import json
 import math
 import os
@@ -18,6 +19,7 @@ import struct
 import sys
 import threading
 import time
+from datetime import datetime
 import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.3-DIAGNOSTICS"
+APP_VERSION = "0.4-CONTINUOUS-LOG"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -236,7 +238,8 @@ class WindowsMemorySource:
 
     def _connect(self):
         now = time.monotonic()
-        if now - self.last_scan < 1.0:
+        # Keep retrying while the HUD is already open; the game may start later.
+        if now - self.last_scan < 0.5:
             return False
         self.last_scan = now
         self.close()
@@ -433,6 +436,67 @@ class VectorEstimator:
         return {"sway": local[0], "heave": local[1], "surge": local[2], "speed": speed}
 
 
+class TelemetryCsvLogger:
+    """Append every successful live telemetry sample to a per-launch CSV file."""
+
+    FIELDS = [
+        "timestamp_local", "elapsed_s", "event", "pid", "speed_mps",
+        "sway_g", "heave_g", "surge_g", "pitch", "roll", "yaw", "detail",
+    ]
+
+    def __init__(self):
+        local_app_data = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        self.log_dir = local_app_data / "ED Flight Vector HUD" / "Logs"
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.path = self.log_dir / f"telemetry_{stamp}_{os.getpid()}.csv"
+        self.started = time.monotonic()
+        self._last_flush = self.started
+        self._file = self.path.open("w", encoding="utf-8-sig", newline="")
+        self._writer = csv.DictWriter(self._file, fieldnames=self.FIELDS)
+        self._writer.writeheader()
+        self._file.flush()
+
+    def _write(self, *, event, pid="", speed="", sway="", heave="", surge="",
+               pitch="", roll="", yaw="", detail=""):
+        self._writer.writerow({
+            "timestamp_local": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "elapsed_s": f"{time.monotonic() - self.started:.3f}",
+            "event": event,
+            "pid": pid,
+            "speed_mps": speed,
+            "sway_g": sway,
+            "heave_g": heave,
+            "surge_g": surge,
+            "pitch": pitch,
+            "roll": roll,
+            "yaw": yaw,
+            "detail": detail,
+        })
+        now = time.monotonic()
+        if now - self._last_flush >= 0.5:
+            self._file.flush()
+            self._last_flush = now
+
+    def event(self, event, detail="", pid=""):
+        self._write(event=event, detail=detail, pid=pid)
+
+    def sample(self, sample: TelemetrySample, pid):
+        self._write(
+            event="SAMPLE", pid=pid, speed=f"{sample.speed:.6f}",
+            sway=f"{sample.sway:.8f}", heave=f"{sample.heave:.8f}",
+            surge=f"{sample.surge:.8f}", pitch=f"{sample.pitch:.6f}",
+            roll=f"{sample.roll:.6f}", yaw=f"{sample.yaw:.6f}",
+        )
+
+    def close(self):
+        try:
+            self._file.flush()
+            self._file.close()
+        except Exception:
+            pass
+
+
 # ---------- Background telemetry worker ----------
 class TelemetryWorker(threading.Thread):
     def __init__(self, offsets, poll_hz=30, demo=False):
@@ -446,6 +510,16 @@ class TelemetryWorker(threading.Thread):
         self.error_text = "Ожидание EliteDangerous64.exe"
         self.zero_since = None
         self.last_debug_write = 0.0
+        self.log_path = ""
+        self._last_logged_status = None
+
+    def _log_status_change(self, logger, status, pid=""):
+        if logger and status != self._last_logged_status:
+            try:
+                logger.event("STATUS", detail=status, pid=pid)
+            except Exception:
+                pass
+            self._last_logged_status = status
 
     def set_offsets(self, offsets):
         self.offsets = offsets
@@ -470,62 +544,89 @@ class TelemetryWorker(threading.Thread):
 
     def run(self):
         started = time.monotonic()
-        if not self.demo and os.name == "nt":
-            try:
-                self.source = WindowsMemorySource(self.offsets)
-            except Exception as exc:
-                self.error_text = str(exc)
-        while not self.stop_event.is_set():
-            tick = time.monotonic()
-            if self.demo:
-                t = tick - started
-                sample = TelemetrySample(
-                    speed=285.0,
-                    sway=0.18 * math.sin(t * 0.55),
-                    heave=0.07 * math.sin(t * 0.9),
-                    surge=0.13 * math.cos(t * 0.42),
-                    pitch=4.0 * math.sin(t * 0.18),
-                    roll=8.0 * math.sin(t * 0.22),
-                    yaw=(t * 7.0) % 360.0,
-                    timestamp=tick,
-                    source="DEMO",
-                )
-                self._put_latest((sample, "ДЕМО • пример движения"))
-            elif self.source:
+        logger = None
+        try:
+            if not self.demo:
                 try:
-                    sample = self.source.read_sample()
-                    if sample:
-                        has_motion_data = any(abs(v) > 0.001 for v in
-                                              (sample.speed, sample.sway, sample.heave, sample.surge))
-                        if has_motion_data:
-                            self.zero_since = None
-                            self.error_text = "LIVE • v0.3 RAW OK"
-                        else:
-                            if self.zero_since is None:
-                                self.zero_since = tick
-                            self.error_text = "LIVE • v0.3 RAW ZERO" if tick - self.zero_since >= 2.0 else "LIVE • v0.3 reading"
-                        self._put_latest((sample, self.error_text))
-                    else:
-                        self.error_text = self.source.connection_status
-                        self._put_latest((None, self.error_text))
+                    logger = TelemetryCsvLogger()
+                    self.log_path = str(logger.path)
+                    logger.event("APP_START", detail=f"{APP_NAME} {APP_VERSION}")
                 except Exception as exc:
-                    self.error_text = f"READ ERR • {exc}"
+                    self.log_path = f"Не удалось создать CSV: {exc}"
+            if not self.demo and os.name == "nt":
+                try:
+                    self.source = WindowsMemorySource(self.offsets)
+                except Exception as exc:
+                    self.error_text = str(exc)
+            while not self.stop_event.is_set():
+                tick = time.monotonic()
+                if self.demo:
+                    t = tick - started
+                    sample = TelemetrySample(
+                        speed=285.0,
+                        sway=0.18 * math.sin(t * 0.55),
+                        heave=0.07 * math.sin(t * 0.9),
+                        surge=0.13 * math.cos(t * 0.42),
+                        pitch=4.0 * math.sin(t * 0.18),
+                        roll=8.0 * math.sin(t * 0.22),
+                        yaw=(t * 7.0) % 360.0,
+                        timestamp=tick,
+                        source="DEMO",
+                    )
+                    self._put_latest((sample, "ДЕМО • пример движения"))
+                elif self.source:
+                    try:
+                        sample = self.source.read_sample()
+                        if sample:
+                            has_motion_data = any(abs(v) > 0.001 for v in
+                                                  (sample.speed, sample.sway, sample.heave, sample.surge))
+                            if has_motion_data:
+                                self.zero_since = None
+                                self.error_text = f"LIVE • {APP_VERSION}"
+                            else:
+                                if self.zero_since is None:
+                                    self.zero_since = tick
+                                self.error_text = f"LIVE • RAW ZERO" if tick - self.zero_since >= 2.0 else "LIVE • reading"
+                            try:
+                                if logger:
+                                    self._log_status_change(logger, "CONNECTED", self.source.pid)
+                                    logger.sample(sample, self.source.pid)
+                            except Exception as log_exc:
+                                self.log_path = f"Ошибка записи CSV: {log_exc}"
+                            self._put_latest((sample, self.error_text))
+                        else:
+                            self.error_text = self.source.connection_status
+                            self._log_status_change(logger, self.error_text, self.source.last_pid or "")
+                            self._put_latest((None, self.error_text))
+                    except Exception as exc:
+                        self.error_text = f"READ ERR • {exc}"
+                        self._log_status_change(logger, self.error_text, self.source.last_pid or "")
+                        self._put_latest((None, self.error_text))
+                    if tick - self.last_debug_write >= 1.0:
+                        debug_lines = self.source.diagnostics()
+                        debug_lines.append(f"Continuous CSV log: {self.log_path or 'not available'}")
+                        write_debug_report(debug_lines)
+                        self.last_debug_write = tick
+                else:
                     self._put_latest((None, self.error_text))
-                if tick - self.last_debug_write >= 1.0:
-                    write_debug_report(self.source.diagnostics())
+                if not self.demo and self.source is None and tick - self.last_debug_write >= 1.0:
+                    write_debug_report([
+                        f"ED Flight Vector HUD {APP_VERSION}",
+                        f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                        f"Status: {self.error_text}",
+                        f"Continuous CSV log: {self.log_path or 'not available'}",
+                        "Memory source could not be initialized; see status above.",
+                    ])
                     self.last_debug_write = tick
-            else:
-                self._put_latest((None, self.error_text))
-            if not self.demo and self.source is None and tick - self.last_debug_write >= 1.0:
-                write_debug_report([
-                    f"ED Flight Vector HUD {APP_VERSION}",
-                    f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-                    f"Status: {self.error_text}",
-                    "Memory source could not be initialized; see status above.",
-                ])
-                self.last_debug_write = tick
-            elapsed = time.monotonic() - tick
-            self.stop_event.wait(max(0.002, (1.0 / self.poll_hz) - elapsed))
+                elapsed = time.monotonic() - tick
+                self.stop_event.wait(max(0.002, (1.0 / self.poll_hz) - elapsed))
+        finally:
+            if logger:
+                try:
+                    logger.event("APP_STOP", detail="HUD closed")
+                    logger.close()
+                except Exception:
+                    pass
 
 
 # ---------- HUD ----------
