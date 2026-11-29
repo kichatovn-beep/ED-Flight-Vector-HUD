@@ -256,15 +256,20 @@ class WindowsMemorySource:
         return struct.unpack("<Q", self._read(address, 8))[0]
 
     def _read_chain(self, chain: list[int]) -> float:
-        # XML format: Offset_0 is relative to the main module; each following
-        # offset is added after dereferencing the previous pointer.
+        # Wagnard XML layout: Offset_0 is relative to the module.
+        # Dereference for every intermediate offset, then ADD the final
+        # offset to the last pointer and read the float there. The final
+        # offset is a field displacement, not another pointer level.
+        if len(chain) < 2:
+            raise ValueError("Цепочка указателей должна содержать минимум два смещения")
         address = self.module_base + chain[0]
-        for offset in chain[1:]:
+        for offset in chain[1:-1]:
             pointer = self._read_pointer(address)
             if pointer < 0x10000 or pointer > 0x00007FFFFFFFFFFF:
-                raise RuntimeError("Цепочка указателей невалидна — возможно, offsets устарели")
+                raise RuntimeError("Цепочка указателей невалидна — проверьте offsets")
             address = pointer + offset
-        value = self._read_float(address)
+        final_address = address + chain[-1]
+        value = self._read_float(final_address)
         if not math.isfinite(value):
             raise RuntimeError("Получено некорректное значение телеметрии")
         return float(value)
@@ -378,6 +383,7 @@ class TelemetryWorker(threading.Thread):
         self.source = None
         self.offsets = offsets
         self.error_text = "Ожидание EliteDangerous64.exe"
+        self.zero_since = None
 
     def set_offsets(self, offsets):
         self.offsets = offsets
@@ -427,7 +433,18 @@ class TelemetryWorker(threading.Thread):
                 try:
                     sample = self.source.read_sample()
                     if sample:
-                        self.error_text = "LIVE • EliteDangerous64.exe"
+                        has_motion_data = any(abs(v) > 0.001 for v in
+                                              (sample.speed, sample.sway, sample.heave, sample.surge))
+                        if has_motion_data:
+                            self.zero_since = None
+                            self.error_text = "LIVE • телеметрия активна"
+                        else:
+                            if self.zero_since is None:
+                                self.zero_since = tick
+                            if tick - self.zero_since >= 2.0:
+                                self.error_text = "LIVE • показания 0 — проверьте движение"
+                            else:
+                                self.error_text = "LIVE • чтение памяти"
                         self._put_latest((sample, self.error_text))
                     else:
                         self.error_text = "Ожидание EliteDangerous64.exe"
@@ -692,7 +709,7 @@ class FlightVectorHUD:
         surge = self.latest_vector.get("surge", 0.0)
         rng = max(50.0, float(self.settings.get("display_range", 500.0)))
 
-        status_color = self.ACCENT if self.latest_sample else self.WARN
+        status_color = self.ACCENT if (self.latest_sample and "показания 0" not in self.status) else self.WARN
         self._draw_text(600, 14, self.status[:35], status_color, 8, "e", "bold")
         self._draw_text(600, 29, f"SPEED  {speed:,.1f} m/s".replace(",", " "), self.TEXT, 9, "e", "bold")
         self._draw_text(824, 14, "×", self.MUTED, 13, "e", "bold")
