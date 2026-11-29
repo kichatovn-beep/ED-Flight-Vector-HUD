@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+settings.json
+build/
+dist/
+*.spec
+.DS_Store
+Thumbs.db

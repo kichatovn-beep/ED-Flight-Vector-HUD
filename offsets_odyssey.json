@@ -1,0 +1,15 @@
+{
+  "source": "Wagnard/EliteDangerous-Motion-Pointer — Odyssey section",
+  "source_url": "https://github.com/Wagnard/EliteDangerous-Motion-Pointer/blob/main/EliteDangerous64_Offsets.xml",
+  "pointer_file_date": "2026-07-09",
+  "note": "Community-maintained read-only memory pointers. Replace/import the latest XML after game updates if telemetry is unavailable or implausible.",
+  "fields": {
+    "Speed": ["05FADAB0", "8", "2A0", "420", "650"],
+    "Sway": ["05FADAB0", "8", "2A0", "420", "8E8"],
+    "Heave": ["05FADAB0", "8", "2A0", "420", "8EC"],
+    "Surge": ["05FADAB0", "8", "2A0", "420", "8F0"],
+    "Pitch": ["05FADAB0", "8", "2A0", "420", "908"],
+    "Roll": ["05FADAB0", "8", "2A0", "420", "910"],
+    "Yaw": ["05FADAB0", "8", "2A0", "420", "90C"]
+  }
+}

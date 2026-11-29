@@ -1,0 +1,6 @@
+The Odyssey memory pointer values in offsets_odyssey.json are transcribed from:
+Wagnard, EliteDangerous-Motion-Pointer, EliteDangerous64_Offsets.xml
+https://github.com/Wagnard/EliteDangerous-Motion-Pointer
+The repository identifies the pointer file as MIT-licensed and the file header dates it 2026-07-09.
+
+ED Flight Vector HUD application code is provided as-is for personal use. It performs read-only process memory access and does not write to or control the game.
