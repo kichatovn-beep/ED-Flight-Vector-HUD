@@ -27,7 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.4-CONTINUOUS-LOG"
+APP_VERSION = "0.5-CONNECTION-STATE-FIX"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -260,7 +260,10 @@ class WindowsMemorySource:
             return False
         self.pid, self.module_base, self.handle = pid, base, handle
         self.last_pid, self.last_module_base = pid, base
-        self.connection_status = f"ПОДКЛЮЧЕНО • PID {pid}"
+        # Finding the process and having valid ship telemetry are separate states.
+        # The root pointer can legitimately be null while the game is loading,
+        # in the main menu, or before the player enters a ship.
+        self.connection_status = f"ИГРА НАЙДЕНА • ожидание телеметрии • PID {pid}"
         self.last_error = ""
         return True
 
@@ -349,6 +352,8 @@ class WindowsMemorySource:
             for axis in ("Sway", "Heave", "Surge"):
                 if abs(values[axis]) > 500:
                     raise RuntimeError("Неправдоподобное значение ускорения — проверь offsets")
+            self.connection_status = f"LIVE • PID {self.pid}"
+            self.last_error = ""
             return TelemetrySample(
                 speed=max(0.0, values["Speed"]),
                 sway=values["Sway"], heave=values["Heave"], surge=values["Surge"],
@@ -356,7 +361,22 @@ class WindowsMemorySource:
                 timestamp=time.monotonic(),
             )
         except Exception as exc:
-            self.last_error = str(exc)
+            error_text = str(exc)
+            self.last_error = error_text
+
+            # A null pointer is not proof that EliteDangerous64.exe disappeared.
+            # During startup/menu/ship loading, the telemetry root may not exist
+            # yet. Keep the process handle and retry the chain on the next poll.
+            # The previous implementation closed the handle here, causing a
+            # reconnect/read-error loop and misleading connection status.
+            if "невалидный указатель" in error_text and "дало 0x0" in error_text:
+                self.connection_status = (
+                    f"ОЖИДАНИЕ • игра найдена, телеметрия ещё не готова • PID {self.pid}"
+                )
+                return None
+
+            # Other read errors may mean the process exited, the handle became
+            # invalid, or offsets are stale. Drop the handle and re-detect safely.
             self.close()
             raise
 
@@ -589,7 +609,7 @@ class TelemetryWorker(threading.Thread):
                                 self.error_text = f"LIVE • RAW ZERO" if tick - self.zero_since >= 2.0 else "LIVE • reading"
                             try:
                                 if logger:
-                                    self._log_status_change(logger, "CONNECTED", self.source.pid)
+                                    self._log_status_change(logger, f"LIVE • PID {self.source.pid}", self.source.pid)
                                     logger.sample(sample, self.source.pid)
                             except Exception as log_exc:
                                 self.log_path = f"Ошибка записи CSV: {log_exc}"
