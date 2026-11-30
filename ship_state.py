@@ -128,7 +128,7 @@ class JournalStatusReader:
         self._last_poll = 0.0
         self._snapshot = ShipRuntimeSnapshot(
             None, None, None, None, None, None, None, None, None, None, None, None,
-            None, None, None, None, None,
+            None, None, None, None, None, None,
         )
         self.errors: list[str] = []
 
