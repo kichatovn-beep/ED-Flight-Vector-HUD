@@ -91,6 +91,7 @@ class JournalStatusReader:
     """Incrementally read the active Journal log and the current Status.json."""
 
     def __init__(self, journal_dir: Path | str | None = None, poll_interval_s: float = 0.75):
+        self._auto_discover = journal_dir is None
         self.journal_dir = Path(journal_dir) if journal_dir is not None else default_journal_directory()
         self.poll_interval_s = max(0.1, float(poll_interval_s))
         self._journal_path: Path | None = None
@@ -205,6 +206,9 @@ class JournalStatusReader:
             return self._snapshot
         self._last_poll = now
         self.errors = []
+        if self._auto_discover:
+            # The HUD may start before the game creates/initializes its journal folder.
+            self.journal_dir = default_journal_directory()
         self._read_journal_increment()
         self._read_status()
 
@@ -224,9 +228,8 @@ class JournalStatusReader:
         fuel_reservoir = _number(fuel.get("FuelReservoir"))
         cargo_mass = _number(status.get("Cargo"))
         current_mass = None
-        # FuelReservoir is reported separately for diagnostics. Its contribution to
-        # ship mass is intentionally excluded until the game's mass semantics are
-        # independently verified; do not silently add an uncertain quantity.
+        # The flight-model mass curve counts the main tank but not the reserve tank.
+        # FuelReservoir remains visible in diagnostics, but is not part of ship mass.
         if all(value is not None for value in (unladen_mass, fuel_main, cargo_mass)):
             current_mass = unladen_mass + fuel_main + cargo_mass
 
