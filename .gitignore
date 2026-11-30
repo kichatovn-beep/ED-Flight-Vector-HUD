@@ -1,6 +1,8 @@
 __pycache__/
 *.py[cod]
 settings.json
+calibration.json
+telemetry_debug.txt
 build/
 dist/
 *.spec

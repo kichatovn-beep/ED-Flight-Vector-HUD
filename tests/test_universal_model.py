@@ -1,0 +1,121 @@
+import math
+import unittest
+
+import ed_flightvector_hud as hud
+
+
+TRUE_GAINS = {
+    "surge_forward": 49.41,
+    "surge_reverse": 42.82,
+    "sway_symmetric": 32.94,
+    "heave_symmetric": 28.75,
+}
+
+
+def make_synthetic_calibration_run():
+    """Build an exact six-axis test sequence with known gains and no rotation."""
+    raw = {"surge": 0.0, "sway": 0.0, "heave": 0.0}
+    velocity = [0.0, 0.0, 0.0]
+    samples = []
+    timestamp = 0.0
+    dt = 0.05
+
+    def acceleration(values):
+        surge_gain = TRUE_GAINS["surge_forward"] if values["surge"] >= 0 else TRUE_GAINS["surge_reverse"]
+        return [
+            values["sway"] * TRUE_GAINS["sway_symmetric"],
+            values["heave"] * TRUE_GAINS["heave_symmetric"],
+            values["surge"] * surge_gain,
+        ]
+
+    def append_sample():
+        samples.append(hud.TelemetrySample(
+            speed=hud._norm3(velocity),
+            sway=raw["sway"],
+            heave=raw["heave"],
+            surge=raw["surge"],
+            pitch=0.0,
+            roll=0.0,
+            yaw=0.0,
+            timestamp=timestamp,
+        ))
+
+    previous_accel = acceleration(raw)
+    append_sample()
+    sequence = [
+        ("surge", 1), ("surge", -1),
+        ("sway", 1), ("sway", -1),
+        ("heave", 1), ("heave", -1),
+    ]
+    for axis, sign in sequence:
+        raw[axis] = sign * 0.8
+        for _ in range(20):  # 1 second on each direction
+            timestamp += dt
+            current_accel = acceleration(raw)
+            for i in range(3):
+                velocity[i] += (previous_accel[i] + current_accel[i]) * 0.5 * dt
+            previous_accel = current_accel
+            append_sample()
+        raw[axis] = 0.0
+        for _ in range(4):  # 0.2 second release interval
+            timestamp += dt
+            current_accel = acceleration(raw)
+            for i in range(3):
+                velocity[i] += (previous_accel[i] + current_accel[i]) * 0.5 * dt
+            previous_accel = current_accel
+            append_sample()
+    return samples
+
+
+class UniversalVectorModelTests(unittest.TestCase):
+    def test_rotation_matrix_preserves_norm_and_round_trips(self):
+        vector = [12.3, -4.5, 67.8]
+        for yaw, pitch, roll in ((0, 0, 0), (20, 10, 5), (135, -25, 33)):
+            matrix = hud.rotation_matrix(yaw, pitch, roll, degrees=True)
+            world = hud.mat_vec(matrix, vector)
+            restored = hud.mat_vec(hud.mat_transpose(matrix), world)
+            self.assertAlmostEqual(hud._norm3(world), hud._norm3(vector), places=9)
+            for actual, expected in zip(restored, vector):
+                self.assertAlmostEqual(actual, expected, places=9)
+
+    def test_calibration_recovers_four_independent_scales(self):
+        samples = make_synthetic_calibration_run()
+        profile, final_vector = hud.fit_universal_calibration(samples)
+        gains = profile["gains_mps2_per_raw"]
+        self.assertAlmostEqual(gains["surge_forward"], TRUE_GAINS["surge_forward"], delta=0.02)
+        self.assertAlmostEqual(gains["surge_reverse"], TRUE_GAINS["surge_reverse"], delta=0.02)
+        self.assertAlmostEqual(gains["sway_symmetric"], TRUE_GAINS["sway_symmetric"], delta=0.02)
+        self.assertAlmostEqual(gains["heave_symmetric"], TRUE_GAINS["heave_symmetric"], delta=0.02)
+        self.assertLess(profile["metrics"]["rmse_mps"], 0.01)
+        self.assertAlmostEqual(hud._norm3(final_vector), samples[-1].speed, delta=1e-6)
+
+    def test_estimator_preserves_inertial_vector_when_ship_yaws(self):
+        profile = {
+            "schema_version": 2,
+            "gains_mps2_per_raw": TRUE_GAINS,
+        }
+        estimator = hud.VectorEstimator(profile)
+        estimator.align_to_ship(hud.TelemetrySample(10.0, 0, 0, 0, 0, 0, 0, 0.0))
+        output = None
+        # A gradual 90-degree yaw with no acceleration: world velocity remains fixed,
+        # while its local ship-axis projection moves from Surge to Sway.
+        for index in range(1, 19):
+            output = estimator.update(hud.TelemetrySample(
+                10.0, 0.0, 0.0, 0.0, 0.0, 0.0, index * 5.0, index * 0.05
+            ))
+        self.assertTrue(output["valid"])
+        self.assertAlmostEqual(output["sway"], -10.0, delta=0.05)
+        self.assertAlmostEqual(output["surge"], 0.0, delta=0.05)
+        self.assertAlmostEqual(math.sqrt(output["sway"] ** 2 + output["heave"] ** 2 + output["surge"] ** 2), 10.0, delta=1e-6)
+
+    def test_telemetry_gap_invalidates_direction_until_realigned(self):
+        profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
+        estimator = hud.VectorEstimator(profile)
+        estimator.align_to_ship(hud.TelemetrySample(10.0, 0, 0, 0, 0, 0, 0, 0.0))
+        output = estimator.update(hud.TelemetrySample(10.0, 0, 0, 0, 0, 0, 0, 0.5))
+        self.assertFalse(output["valid"])
+        self.assertIsNone(estimator.v_world)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
