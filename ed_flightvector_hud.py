@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import ctypes
 import csv
+import io
+import subprocess
 import json
 import math
 import os
@@ -27,7 +29,7 @@ from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.6.2-CALIBRATION-STATE-FIX"
+APP_VERSION = "0.6.3-PROCESS-DETECTION-DIAGNOSTICS"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -210,6 +212,8 @@ class WindowsMemorySource:
         self.last_error = ""
         self.last_pid = None
         self.last_module_base = None
+        self.process_scan_report: list[str] = []
+        self.process_candidates: list[tuple[int, str]] = []
 
     def _configure_api(self):
         k = self.kernel32
@@ -260,69 +264,164 @@ class WindowsMemorySource:
         self.offsets = offsets
         self.close()
 
-    def _find_pid(self):
+    @staticmethod
+    def parse_tasklist_csv(output: str) -> list[int]:
+        """Parse tasklist /FO CSV output and return matching game PIDs."""
+        found = []
+        try:
+            rows = csv.reader(io.StringIO(output or ""))
+            for row in rows:
+                if len(row) < 2:
+                    continue
+                image_name = row[0].strip().strip('"').lower()
+                if image_name != "elitedangerous64.exe":
+                    continue
+                pid_text = row[1].strip().replace(",", "")
+                if pid_text.isdigit():
+                    pid = int(pid_text)
+                    if pid > 0 and pid not in found:
+                        found.append(pid)
+        except Exception:
+            pass
+        return found
+
+    def _find_pids_toolhelp(self) -> tuple[list[int], list[str]]:
+        """Enumerate all matching processes using the native Toolhelp API."""
+        pids: list[int] = []
+        report: list[str] = []
+        ctypes.set_last_error(0)
         snap = self.kernel32.CreateToolhelp32Snapshot(self.TH32CS_SNAPPROCESS, 0)
-        if snap == self.INVALID_HANDLE_VALUE:
-            return None
+        if snap == self.INVALID_HANDLE_VALUE or not snap:
+            err = ctypes.get_last_error()
+            report.append(f"Toolhelp snapshot: FAILED WinError {err}")
+            return pids, report
         try:
             entry = self.PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(entry)
+            ctypes.set_last_error(0)
             ok = self.kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            if not ok:
+                report.append(f"Process32FirstW: FAILED WinError {ctypes.get_last_error()}")
+                return pids, report
+            seen = 0
             while ok:
-                if entry.szExeFile.lower() == "elitedangerous64.exe":
-                    return int(entry.th32ProcessID)
+                seen += 1
+                image_name = str(entry.szExeFile).strip()
+                if image_name.lower() == "elitedangerous64.exe":
+                    pid = int(entry.th32ProcessID)
+                    if pid > 0 and pid not in pids:
+                        pids.append(pid)
                 ok = self.kernel32.Process32NextW(snap, ctypes.byref(entry))
+            err = ctypes.get_last_error()
+            report.append(f"Toolhelp snapshot: OK; entries={seen}; matches={pids}; last_error={err}")
         finally:
             self.kernel32.CloseHandle(snap)
-        return None
+        return pids, report
+
+    def _find_pids_tasklist(self) -> tuple[list[int], list[str]]:
+        """Fallback enumerator using the Windows built-in tasklist command."""
+        try:
+            completed = subprocess.run(
+                ["tasklist.exe", "/FI", "IMAGENAME eq EliteDangerous64.exe", "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+            )
+            pids = self.parse_tasklist_csv(completed.stdout)
+            stdout_summary = " | ".join(line.strip() for line in completed.stdout.splitlines() if line.strip())
+            stderr_summary = " | ".join(line.strip() for line in completed.stderr.splitlines() if line.strip())
+            report = [
+                f"tasklist: exit={completed.returncode}; matches={pids}; stdout={stdout_summary[:400]!r}"
+            ]
+            if stderr_summary:
+                report.append(f"tasklist stderr={stderr_summary[:300]!r}")
+            return pids, report
+        except Exception as exc:
+            return [], [f"tasklist fallback: FAILED {type(exc).__name__}: {exc}"]
+
+    def _find_pids(self) -> list[int]:
+        """Combine native enumeration with tasklist fallback and retain diagnostics."""
+        toolhelp_pids, toolhelp_report = self._find_pids_toolhelp()
+        tasklist_pids, tasklist_report = self._find_pids_tasklist()
+        ordered = []
+        for pid in toolhelp_pids + tasklist_pids:
+            if pid not in ordered:
+                ordered.append(pid)
+        self.process_scan_report = toolhelp_report + tasklist_report
+        self.process_candidates = [(pid, "Toolhelp/tasklist") for pid in ordered]
+        self.process_scan_report.append(f"Combined candidate PIDs: {ordered}")
+        return ordered
 
     def _find_module_base(self, pid):
         flags = self.TH32CS_SNAPMODULE | self.TH32CS_SNAPMODULE32
+        ctypes.set_last_error(0)
         snap = self.kernel32.CreateToolhelp32Snapshot(flags, pid)
-        if snap == self.INVALID_HANDLE_VALUE:
+        if snap == self.INVALID_HANDLE_VALUE or not snap:
+            self.process_scan_report.append(
+                f"Module snapshot PID {pid}: FAILED WinError {ctypes.get_last_error()}"
+            )
             return None
         try:
             entry = self.MODULEENTRY32W()
             entry.dwSize = ctypes.sizeof(entry)
+            ctypes.set_last_error(0)
             ok = self.kernel32.Module32FirstW(snap, ctypes.byref(entry))
+            if not ok:
+                self.process_scan_report.append(
+                    f"Module32FirstW PID {pid}: FAILED WinError {ctypes.get_last_error()}"
+                )
+                return None
             while ok:
-                if entry.szModule.lower() == "elitedangerous64.exe":
-                    return int(entry.modBaseAddr or 0)
+                if str(entry.szModule).lower() == "elitedangerous64.exe":
+                    base = int(entry.modBaseAddr or 0)
+                    self.process_scan_report.append(f"Module base PID {pid}: 0x{base:X}")
+                    return base
                 ok = self.kernel32.Module32NextW(snap, ctypes.byref(entry))
+            self.process_scan_report.append(
+                f"Module snapshot PID {pid}: executable module not present; last_error={ctypes.get_last_error()}"
+            )
         finally:
             self.kernel32.CloseHandle(snap)
         return None
 
     def _connect(self):
         now = time.monotonic()
-        # Keep retrying while the HUD is already open; the game may start later.
+        # Retry continuously: HUD can start before the game or while it is loading.
         if now - self.last_scan < 0.5:
             return False
         self.last_scan = now
         self.close()
-        pid = self._find_pid()
-        if not pid:
+        candidate_pids = self._find_pids()
+        if not candidate_pids:
             self.connection_status = "ОЖИДАНИЕ • процесс игры не найден"
+            self.last_error = "Process enumeration returned no matching PID"
             return False
-        base = self._find_module_base(pid)
-        if not base:
-            err = ctypes.get_last_error()
-            self.connection_status = f"ОШИБКА • модуль игры не найден ({err})"
-            return False
-        handle = self.kernel32.OpenProcess(self.PROCESS_QUERY_INFORMATION | self.PROCESS_VM_READ,
-                                           False, pid)
-        if not handle:
-            err = ctypes.get_last_error()
-            self.connection_status = f"ОШИБКА • OpenProcess WinError {err}"
-            return False
-        self.pid, self.module_base, self.handle = pid, base, handle
-        self.last_pid, self.last_module_base = pid, base
-        # Finding the process and having valid ship telemetry are separate states.
-        # The root pointer can legitimately be null while the game is loading,
-        # in the main menu, or before the player enters a ship.
-        self.connection_status = f"ИГРА НАЙДЕНА • ожидание телеметрии • PID {pid}"
-        self.last_error = ""
-        return True
+
+        failures = []
+        for pid in candidate_pids:
+            base = self._find_module_base(pid)
+            if not base:
+                failures.append(f"PID {pid}: module base unavailable")
+                continue
+            ctypes.set_last_error(0)
+            handle = self.kernel32.OpenProcess(
+                self.PROCESS_QUERY_INFORMATION | self.PROCESS_VM_READ, False, pid
+            )
+            if not handle:
+                err = ctypes.get_last_error()
+                failures.append(f"PID {pid}: OpenProcess WinError {err}")
+                self.process_scan_report.append(failures[-1])
+                continue
+            self.pid, self.module_base, self.handle = pid, base, handle
+            self.last_pid, self.last_module_base = pid, base
+            self.connection_status = f"ИГРА НАЙДЕНА • ожидание телеметрии • PID {pid}"
+            self.last_error = ""
+            self.process_scan_report.append(f"Selected PID {pid}; module_base=0x{base:X}; OpenProcess=OK")
+            return True
+
+        self.connection_status = "ИГРА НАЙДЕНА • ошибка доступа/модуля"
+        self.last_error = "; ".join(failures) or "No candidate process could be opened"
+        self.process_scan_report.extend(failures)
+        return False
 
     def _read(self, address: int, size: int) -> bytes:
         if not self.handle or address <= 0:
@@ -389,6 +488,8 @@ class WindowsMemorySource:
             "Offsets: " + json.dumps(self.offsets, ensure_ascii=False),
             f"Connection: {self.connection_status}",
             f"Last error: {self.last_error or 'none'}",
+            "Process enumeration diagnostics:",
+            *[f"  {item}" for item in self.process_scan_report[-20:]],
             "Raw telemetry values (read directly from process memory):",
         ]
         for name in ("Speed", "Sway", "Heave", "Surge", "Pitch", "Roll", "Yaw"):
