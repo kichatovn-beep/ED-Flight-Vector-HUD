@@ -102,6 +102,7 @@ class ShipRuntimeSnapshot:
     thruster_modules_json: str | None
     journal_timestamp: str | None
     status_timestamp: str | None
+    heading_deg: float | None
 
     @property
     def profile_key(self) -> str | None:
@@ -128,7 +129,7 @@ class JournalStatusReader:
         self._last_poll = 0.0
         self._snapshot = ShipRuntimeSnapshot(
             None, None, None, None, None, None, None, None, None, None, None, None,
-            None, None, None, None, None, None,
+            None, None, None, None, None, None, None,
         )
         self.errors: list[str] = []
 
@@ -250,6 +251,7 @@ class JournalStatusReader:
         fuel_main = _number(fuel.get("FuelMain"))
         fuel_reservoir = _number(fuel.get("FuelReservoir"))
         cargo_mass = _number(status.get("Cargo"))
+        heading_deg = _number(status.get("Heading"))
         current_mass = None
         # The flight-model mass curve counts the main tank but not the reserve tank.
         # FuelReservoir remains visible in diagnostics, but is not part of ship mass.
@@ -283,6 +285,7 @@ class JournalStatusReader:
             thruster_modules_json=thruster_modules_json,
             journal_timestamp=loadout.get("timestamp") if isinstance(loadout.get("timestamp"), str) else None,
             status_timestamp=status.get("timestamp") if isinstance(status.get("timestamp"), str) else None,
+            heading_deg=heading_deg,
         )
         return self._snapshot
 
@@ -303,6 +306,8 @@ class JournalStatusReader:
             f"  Cargo mass: {snapshot.cargo_mass_t if snapshot.cargo_mass_t is not None else 'n/a'} t",
             f"  Current mass estimate: {snapshot.current_mass_t if snapshot.current_mass_t is not None else 'n/a'} t",
             f"  ENG pips: {snapshot.eng_pips if snapshot.eng_pips is not None else 'n/a'}",
+            f"  Status heading: {snapshot.heading_deg if snapshot.heading_deg is not None else 'n/a'} deg",
+            f"  Status timestamp: {snapshot.status_timestamp or 'not available'}",
             f"  Fitted modules: {snapshot.modules_count if snapshot.modules_count is not None else 'n/a'}",
             f"  Modules fingerprint: {snapshot.modules_fingerprint or 'not available'}",
             f"  Thruster / Engine module records: {snapshot.thruster_modules_json or 'not found'}",
