@@ -28,8 +28,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
 
+from ship_state import JournalStatusReader
+
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.6.3-PROCESS-DETECTION-DIAGNOSTICS"
+APP_VERSION = "0.6.4-SHIP-STATE-DIAGNOSTICS"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -1079,6 +1081,9 @@ class TelemetryWorker(threading.Thread):
         self._calibration_active = False
         self._calibration_samples = []
         self._calibration_limit = 5000
+        self.ship_reader = JournalStatusReader()
+        self._last_ship_signature = None
+        self._ship_state_error = ""
 
     @property
     def calibration_active(self):
@@ -1173,6 +1178,27 @@ class TelemetryWorker(threading.Thread):
                     self.error_text = str(exc)
             while not self.stop_event.is_set():
                 tick = time.monotonic()
+                if not self.demo:
+                    try:
+                        ship_snapshot = self.ship_reader.read_snapshot()
+                        signature = (ship_snapshot.profile_key, ship_snapshot.modules_fingerprint)
+                        if ship_snapshot.ship_id is not None and signature != self._last_ship_signature:
+                            self._last_ship_signature = signature
+                            if logger:
+                                logger.event(
+                                    "SHIP_STATE",
+                                    detail=(
+                                        f"ship={ship_snapshot.ship}; ship_id={ship_snapshot.ship_id}; "
+                                        f"profile_key={ship_snapshot.profile_key}; "
+                                        f"modules={ship_snapshot.modules_count}; "
+                                        f"mass_estimate_t={ship_snapshot.current_mass_t}; "
+                                        f"eng_pips={ship_snapshot.eng_pips}"
+                                    ),
+                                    pid=self.source.pid if self.source and self.source.pid else "",
+                                )
+                        self._ship_state_error = ""
+                    except Exception as ship_exc:
+                        self._ship_state_error = f"{type(ship_exc).__name__}: {ship_exc}"
                 if self.demo:
                     t = tick - started
                     sample = TelemetrySample(
@@ -1218,19 +1244,28 @@ class TelemetryWorker(threading.Thread):
                         self._put_latest((None, self.error_text))
                     if tick - self.last_debug_write >= 1.0:
                         debug_lines = self.source.diagnostics()
+                        debug_lines.extend(self.ship_reader.diagnostics(refresh=True))
+                        if self._ship_state_error:
+                            debug_lines.append(f"Ship-state reader error: {self._ship_state_error}")
                         debug_lines.append(f"Continuous CSV log: {self.log_path or 'not available'}")
                         write_debug_report(debug_lines)
                         self.last_debug_write = tick
                 else:
                     self._put_latest((None, self.error_text))
                 if not self.demo and self.source is None and tick - self.last_debug_write >= 1.0:
-                    write_debug_report([
+                    debug_report = [
                         f"ED Flight Vector HUD {APP_VERSION}",
                         f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
                         f"Status: {self.error_text}",
+                    ]
+                    debug_report.extend(self.ship_reader.diagnostics(refresh=True))
+                    if self._ship_state_error:
+                        debug_report.append(f"Ship-state reader error: {self._ship_state_error}")
+                    debug_report.extend([
                         f"Continuous CSV log: {self.log_path or 'not available'}",
                         "Memory source could not be initialized; see status above.",
                     ])
+                    write_debug_report(debug_report)
                     self.last_debug_write = tick
                 elapsed = time.monotonic() - tick
                 self.stop_event.wait(max(0.002, (1.0 / self.poll_hz) - elapsed))
