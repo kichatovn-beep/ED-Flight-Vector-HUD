@@ -28,8 +28,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
 
+from ship_state import JournalStatusReader
+
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.6.3-PROCESS-DETECTION-DIAGNOSTICS"
+APP_VERSION = "0.6.5-ROTATION-REFERENCE-DIAGNOSTICS"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -1004,7 +1006,8 @@ class TelemetryCsvLogger:
 
     FIELDS = [
         "timestamp_local", "elapsed_s", "event", "pid", "speed_mps",
-        "sway_raw", "heave_raw", "surge_raw", "pitch", "roll", "yaw", "detail",
+        "sway_raw", "heave_raw", "surge_raw", "pitch", "roll", "yaw",
+        "heading_status_deg", "eng_pips", "current_mass_t", "status_timestamp", "detail",
     ]
 
     def __init__(self):
@@ -1021,7 +1024,8 @@ class TelemetryCsvLogger:
         self._file.flush()
 
     def _write(self, *, event, pid="", speed="", sway="", heave="", surge="",
-               pitch="", roll="", yaw="", detail=""):
+               pitch="", roll="", yaw="", heading_status_deg="", eng_pips="",
+               current_mass_t="", status_timestamp="", detail=""):
         self._writer.writerow({
             "timestamp_local": datetime.now().astimezone().isoformat(timespec="milliseconds"),
             "elapsed_s": f"{time.monotonic() - self.started:.3f}",
@@ -1034,6 +1038,10 @@ class TelemetryCsvLogger:
             "pitch": pitch,
             "roll": roll,
             "yaw": yaw,
+            "heading_status_deg": heading_status_deg,
+            "eng_pips": eng_pips,
+            "current_mass_t": current_mass_t,
+            "status_timestamp": status_timestamp,
             "detail": detail,
         })
         now = time.monotonic()
@@ -1044,12 +1052,25 @@ class TelemetryCsvLogger:
     def event(self, event, detail="", pid=""):
         self._write(event=event, detail=detail, pid=pid)
 
-    def sample(self, sample: TelemetrySample, pid):
+    def sample(self, sample: TelemetrySample, pid, ship_snapshot=None):
+        def optional_number(value):
+            return "" if value is None else f"{float(value):.6f}"
+
         self._write(
             event="SAMPLE", pid=pid, speed=f"{sample.speed:.6f}",
             sway=f"{sample.sway:.8f}", heave=f"{sample.heave:.8f}",
             surge=f"{sample.surge:.8f}", pitch=f"{sample.pitch:.6f}",
             roll=f"{sample.roll:.6f}", yaw=f"{sample.yaw:.6f}",
+            heading_status_deg=optional_number(
+                getattr(ship_snapshot, "heading_deg", None)
+            ),
+            eng_pips=optional_number(getattr(ship_snapshot, "eng_pips", None)),
+            current_mass_t=optional_number(
+                getattr(ship_snapshot, "current_mass_t", None)
+            ),
+            status_timestamp=(
+                getattr(ship_snapshot, "status_timestamp", None) or ""
+            ),
         )
 
     def close(self):
@@ -1079,6 +1100,9 @@ class TelemetryWorker(threading.Thread):
         self._calibration_active = False
         self._calibration_samples = []
         self._calibration_limit = 5000
+        self.ship_reader = JournalStatusReader()
+        self._last_ship_signature = None
+        self._ship_state_error = ""
 
     @property
     def calibration_active(self):
@@ -1173,6 +1197,28 @@ class TelemetryWorker(threading.Thread):
                     self.error_text = str(exc)
             while not self.stop_event.is_set():
                 tick = time.monotonic()
+                ship_snapshot = None
+                if not self.demo:
+                    try:
+                        ship_snapshot = self.ship_reader.read_snapshot()
+                        signature = (ship_snapshot.profile_key, ship_snapshot.modules_fingerprint)
+                        if ship_snapshot.ship_id is not None and signature != self._last_ship_signature:
+                            self._last_ship_signature = signature
+                            if logger:
+                                logger.event(
+                                    "SHIP_STATE",
+                                    detail=(
+                                        f"ship={ship_snapshot.ship}; ship_id={ship_snapshot.ship_id}; "
+                                        f"profile_key={ship_snapshot.profile_key}; "
+                                        f"modules={ship_snapshot.modules_count}; "
+                                        f"mass_estimate_t={ship_snapshot.current_mass_t}; "
+                                        f"eng_pips={ship_snapshot.eng_pips}"
+                                    ),
+                                    pid=self.source.pid if self.source and self.source.pid else "",
+                                )
+                        self._ship_state_error = ""
+                    except Exception as ship_exc:
+                        self._ship_state_error = f"{type(ship_exc).__name__}: {ship_exc}"
                 if self.demo:
                     t = tick - started
                     sample = TelemetrySample(
@@ -1204,7 +1250,7 @@ class TelemetryWorker(threading.Thread):
                             try:
                                 if logger:
                                     self._log_status_change(logger, f"LIVE • PID {self.source.pid}", self.source.pid)
-                                    logger.sample(sample, self.source.pid)
+                                    logger.sample(sample, self.source.pid, ship_snapshot)
                             except Exception as log_exc:
                                 self.log_path = f"Ошибка записи CSV: {log_exc}"
                             self._put_latest((sample, self.error_text))
@@ -1218,19 +1264,28 @@ class TelemetryWorker(threading.Thread):
                         self._put_latest((None, self.error_text))
                     if tick - self.last_debug_write >= 1.0:
                         debug_lines = self.source.diagnostics()
+                        debug_lines.extend(self.ship_reader.diagnostics(refresh=True))
+                        if self._ship_state_error:
+                            debug_lines.append(f"Ship-state reader error: {self._ship_state_error}")
                         debug_lines.append(f"Continuous CSV log: {self.log_path or 'not available'}")
                         write_debug_report(debug_lines)
                         self.last_debug_write = tick
                 else:
                     self._put_latest((None, self.error_text))
                 if not self.demo and self.source is None and tick - self.last_debug_write >= 1.0:
-                    write_debug_report([
+                    debug_report = [
                         f"ED Flight Vector HUD {APP_VERSION}",
                         f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
                         f"Status: {self.error_text}",
+                    ]
+                    debug_report.extend(self.ship_reader.diagnostics(refresh=True))
+                    if self._ship_state_error:
+                        debug_report.append(f"Ship-state reader error: {self._ship_state_error}")
+                    debug_report.extend([
                         f"Continuous CSV log: {self.log_path or 'not available'}",
                         "Memory source could not be initialized; see status above.",
                     ])
+                    write_debug_report(debug_report)
                     self.last_debug_write = tick
                 elapsed = time.monotonic() - tick
                 self.stop_event.wait(max(0.002, (1.0 / self.poll_hz) - elapsed))
