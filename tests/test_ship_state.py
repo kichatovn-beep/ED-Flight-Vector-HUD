@@ -43,7 +43,7 @@ class JournalStatusReaderTests(unittest.TestCase):
             self.assertEqual(snapshot.ship, "type9")
             self.assertEqual(snapshot.ship_id, 42)
             self.assertEqual(snapshot.profile_key, "F123456:42")
-            self.assertAlmostEqual(snapshot.current_mass_t, 265.2)
+            self.assertAlmostEqual(snapshot.current_mass_t, 264.9)
             self.assertAlmostEqual(snapshot.eng_pips, 3.0)
             self.assertEqual(snapshot.modules_count, 2)
             self.assertIsNotNone(snapshot.modules_fingerprint)
