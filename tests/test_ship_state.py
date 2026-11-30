@@ -63,6 +63,7 @@ class JournalStatusReaderTests(unittest.TestCase):
                 "Fuel": {"FuelMain": 32.4, "FuelReservoir": 0.3},
                 "Cargo": 12.0,
                 "Pips": [4, 6, 2],
+                "Heading": 109.0,
             }), encoding="utf-8")
 
             snapshot = self.make_reader(root).read_snapshot(force=True)
@@ -72,6 +73,8 @@ class JournalStatusReaderTests(unittest.TestCase):
             self.assertEqual(snapshot.profile_key, "F123456:42")
             self.assertAlmostEqual(snapshot.current_mass_t, 264.9)
             self.assertAlmostEqual(snapshot.eng_pips, 3.0)
+            self.assertAlmostEqual(snapshot.heading_deg, 109.0)
+            self.assertEqual(snapshot.status_timestamp, "2026-11-30T22:00:02Z")
             self.assertEqual(snapshot.modules_count, 2)
             self.assertIsNotNone(snapshot.modules_fingerprint)
 
