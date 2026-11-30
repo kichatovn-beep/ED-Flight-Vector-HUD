@@ -15,6 +15,32 @@ class JournalStatusReaderTests(unittest.TestCase):
     def make_reader(self, root: Path) -> JournalStatusReader:
         return JournalStatusReader(root, poll_interval_s=0.1)
 
+    def test_exposes_only_thruster_module_and_engineering_for_diagnostics(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            journal = root / "Journal.20261130-220000.01.log"
+            with journal.open("w", encoding="utf-8") as stream:
+                write_json_line(stream, {"event": "LoadGame", "FID": "F123456"})
+                write_json_line(stream, {
+                    "event": "Loadout",
+                    "Ship": "lakonminer",
+                    "ShipID": 42,
+                    "UnladenMass": 571.0,
+                    "Modules": [
+                        {"Slot": "Engine", "Item": "int_engine_size8_class5",
+                         "Engineering": {"BlueprintName": "Clean", "Level": 5},
+                         "EngineeringModifiers": [{"Label": "OptimalMultiplier", "Value": 1.15}]},
+                        {"Slot": "PowerPlant", "Item": "int_powerplant_size8_class5"},
+                    ],
+                })
+            snapshot = self.make_reader(root).read_snapshot(force=True)
+            self.assertIsNotNone(snapshot.thruster_modules_json)
+            records = json.loads(snapshot.thruster_modules_json)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["Slot"], "Engine")
+            self.assertEqual(records[0]["Engineering"]["BlueprintName"], "Clean")
+            self.assertEqual(records[0]["EngineeringModifiers"][0]["Value"], 1.15)
+
     def test_reads_commander_loadout_mass_and_eng_pips(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
