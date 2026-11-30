@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from ship_state import JournalStatusReader
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.6.4-SHIP-STATE-DIAGNOSTICS"
+APP_VERSION = "0.6.5-ROTATION-REFERENCE-DIAGNOSTICS"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -1006,7 +1006,8 @@ class TelemetryCsvLogger:
 
     FIELDS = [
         "timestamp_local", "elapsed_s", "event", "pid", "speed_mps",
-        "sway_raw", "heave_raw", "surge_raw", "pitch", "roll", "yaw", "detail",
+        "sway_raw", "heave_raw", "surge_raw", "pitch", "roll", "yaw",
+        "heading_status_deg", "eng_pips", "current_mass_t", "status_timestamp", "detail",
     ]
 
     def __init__(self):
@@ -1023,7 +1024,8 @@ class TelemetryCsvLogger:
         self._file.flush()
 
     def _write(self, *, event, pid="", speed="", sway="", heave="", surge="",
-               pitch="", roll="", yaw="", detail=""):
+               pitch="", roll="", yaw="", heading_status_deg="", eng_pips="",
+               current_mass_t="", status_timestamp="", detail=""):
         self._writer.writerow({
             "timestamp_local": datetime.now().astimezone().isoformat(timespec="milliseconds"),
             "elapsed_s": f"{time.monotonic() - self.started:.3f}",
@@ -1036,6 +1038,10 @@ class TelemetryCsvLogger:
             "pitch": pitch,
             "roll": roll,
             "yaw": yaw,
+            "heading_status_deg": heading_status_deg,
+            "eng_pips": eng_pips,
+            "current_mass_t": current_mass_t,
+            "status_timestamp": status_timestamp,
             "detail": detail,
         })
         now = time.monotonic()
@@ -1046,12 +1052,25 @@ class TelemetryCsvLogger:
     def event(self, event, detail="", pid=""):
         self._write(event=event, detail=detail, pid=pid)
 
-    def sample(self, sample: TelemetrySample, pid):
+    def sample(self, sample: TelemetrySample, pid, ship_snapshot=None):
+        def optional_number(value):
+            return "" if value is None else f"{float(value):.6f}"
+
         self._write(
             event="SAMPLE", pid=pid, speed=f"{sample.speed:.6f}",
             sway=f"{sample.sway:.8f}", heave=f"{sample.heave:.8f}",
             surge=f"{sample.surge:.8f}", pitch=f"{sample.pitch:.6f}",
             roll=f"{sample.roll:.6f}", yaw=f"{sample.yaw:.6f}",
+            heading_status_deg=optional_number(
+                getattr(ship_snapshot, "heading_deg", None)
+            ),
+            eng_pips=optional_number(getattr(ship_snapshot, "eng_pips", None)),
+            current_mass_t=optional_number(
+                getattr(ship_snapshot, "current_mass_t", None)
+            ),
+            status_timestamp=(
+                getattr(ship_snapshot, "status_timestamp", None) or ""
+            ),
         )
 
     def close(self):
@@ -1178,6 +1197,7 @@ class TelemetryWorker(threading.Thread):
                     self.error_text = str(exc)
             while not self.stop_event.is_set():
                 tick = time.monotonic()
+                ship_snapshot = None
                 if not self.demo:
                     try:
                         ship_snapshot = self.ship_reader.read_snapshot()
@@ -1230,7 +1250,7 @@ class TelemetryWorker(threading.Thread):
                             try:
                                 if logger:
                                     self._log_status_change(logger, f"LIVE • PID {self.source.pid}", self.source.pid)
-                                    logger.sample(sample, self.source.pid)
+                                    logger.sample(sample, self.source.pid, ship_snapshot)
                             except Exception as log_exc:
                                 self.log_path = f"Ошибка записи CSV: {log_exc}"
                             self._put_latest((sample, self.error_text))
