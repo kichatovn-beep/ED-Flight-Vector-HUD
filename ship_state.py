@@ -224,8 +224,11 @@ class JournalStatusReader:
         fuel_reservoir = _number(fuel.get("FuelReservoir"))
         cargo_mass = _number(status.get("Cargo"))
         current_mass = None
-        if all(value is not None for value in (unladen_mass, fuel_main, fuel_reservoir, cargo_mass)):
-            current_mass = unladen_mass + fuel_main + fuel_reservoir + cargo_mass
+        # FuelReservoir is reported separately for diagnostics. Its contribution to
+        # ship mass is intentionally excluded until the game's mass semantics are
+        # independently verified; do not silently add an uncertain quantity.
+        if all(value is not None for value in (unladen_mass, fuel_main, cargo_mass)):
+            current_mass = unladen_mass + fuel_main + cargo_mass
 
         modules = loadout.get("Modules")
         modules_count, fingerprint = _module_fingerprint(modules)
