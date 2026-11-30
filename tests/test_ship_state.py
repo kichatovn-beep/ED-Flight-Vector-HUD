@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from ship_state import JournalStatusReader
 
@@ -111,6 +112,23 @@ class JournalStatusReaderTests(unittest.TestCase):
         self.assertIsNone(snapshot.ship)
         self.assertIsNone(snapshot.current_mass_t)
         self.assertIsNone(snapshot.profile_key)
+
+    def test_default_discovery_retries_when_journal_folder_appears(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            journal_dir = root / "Saved Games" / "Frontier Developments" / "Elite Dangerous"
+            journal_dir.mkdir(parents=True)
+            journal = journal_dir / "Journal.20261130-220000.01.log"
+            with journal.open("w", encoding="utf-8") as stream:
+                write_json_line(stream, {"event": "LoadGame", "FID": "F123456"})
+                write_json_line(stream, {"event": "Loadout", "Ship": "type9", "ShipID": 42, "UnladenMass": 220.5, "Modules": []})
+            reader = JournalStatusReader()
+            with mock.patch("ship_state.default_journal_directory", return_value=None):
+                self.assertIsNone(reader.read_snapshot(force=True).ship)
+            with mock.patch("ship_state.default_journal_directory", return_value=journal_dir):
+                snapshot = reader.read_snapshot(force=True)
+            self.assertEqual(snapshot.ship, "type9")
+            self.assertEqual(snapshot.profile_key, "F123456:42")
 
 
 if __name__ == "__main__":
