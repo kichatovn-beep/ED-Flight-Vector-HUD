@@ -48,6 +48,28 @@ def _integer(value: Any) -> int | None:
     return value
 
 
+def _thruster_modules_json(modules: Any) -> str | None:
+    """Serialize only fitted thruster/Engine slot records for build diagnostics."""
+    if not isinstance(modules, list):
+        return None
+    selected = []
+    for module in modules:
+        if not isinstance(module, dict):
+            continue
+        slot = module.get("Slot")
+        item = module.get("Item")
+        slot_text = slot.casefold() if isinstance(slot, str) else ""
+        item_text = item.casefold() if isinstance(item, str) else ""
+        if slot_text in {"engine", "thrusters"} or "engine" in item_text or "thruster" in item_text:
+            selected.append(module)
+    if not selected:
+        return None
+    try:
+        return json.dumps(selected, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+
+
 def _module_fingerprint(modules: Any) -> tuple[int | None, str | None]:
     if not isinstance(modules, list):
         return None, None
@@ -77,6 +99,7 @@ class ShipRuntimeSnapshot:
     eng_pips: float | None
     modules_count: int | None
     modules_fingerprint: str | None
+    thruster_modules_json: str | None
     journal_timestamp: str | None
     status_timestamp: str | None
 
@@ -235,6 +258,7 @@ class JournalStatusReader:
 
         modules = loadout.get("Modules")
         modules_count, fingerprint = _module_fingerprint(modules)
+        thruster_modules_json = _thruster_modules_json(modules)
         ship_id = _integer(loadout.get("ShipID"))
         ship = loadout.get("Ship") if isinstance(loadout.get("Ship"), str) else None
         ship_name = loadout.get("ShipName") if isinstance(loadout.get("ShipName"), str) else None
@@ -256,6 +280,7 @@ class JournalStatusReader:
             eng_pips=eng_pips,
             modules_count=modules_count,
             modules_fingerprint=fingerprint,
+            thruster_modules_json=thruster_modules_json,
             journal_timestamp=loadout.get("timestamp") if isinstance(loadout.get("timestamp"), str) else None,
             status_timestamp=status.get("timestamp") if isinstance(status.get("timestamp"), str) else None,
         )
@@ -280,6 +305,7 @@ class JournalStatusReader:
             f"  ENG pips: {snapshot.eng_pips if snapshot.eng_pips is not None else 'n/a'}",
             f"  Fitted modules: {snapshot.modules_count if snapshot.modules_count is not None else 'n/a'}",
             f"  Modules fingerprint: {snapshot.modules_fingerprint or 'not available'}",
+            f"  Thruster / Engine module records: {snapshot.thruster_modules_json or 'not found'}",
             f"  Profile key: {snapshot.profile_key or 'not available'}",
         ]
         lines.extend(f"  Warning: {error}" for error in self.errors)
