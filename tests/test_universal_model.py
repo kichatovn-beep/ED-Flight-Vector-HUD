@@ -1,5 +1,9 @@
 import math
 import unittest
+import json
+import tempfile
+from pathlib import Path
+from unittest import mock
 
 import ed_flightvector_hud as hud
 
@@ -136,6 +140,67 @@ class UniversalVectorModelTests(unittest.TestCase):
         self.assertGreaterEqual(coverage["Sway−"], 0.3)
         self.assertGreaterEqual(coverage["Heave+"], 0.3)
         self.assertGreaterEqual(coverage["Heave−"], 0.3)
+
+
+    def test_estimator_returns_separate_game_and_vector_speed(self):
+        profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
+        estimator = hud.VectorEstimator(profile)
+        sample = hud.TelemetrySample(50.0, 0, 0, 0, 0, 0, 0, 0.0)
+        estimator.align_to_ship(sample)
+        output = estimator.update(sample)
+        self.assertTrue(output["valid"])
+        self.assertAlmostEqual(output["speed"], 50.0, places=6)
+        self.assertAlmostEqual(output["vector_speed"], 50.0, places=6)
+
+    def test_set_calibration_confirms_activation_and_rejects_invalid_vector(self):
+        profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
+        estimator = hud.VectorEstimator()
+        self.assertFalse(estimator.set_calibration(profile, [1.0, float("nan"), 2.0]))
+        self.assertFalse(estimator.calibrated)
+        self.assertTrue(estimator.set_calibration(profile, [0.0, 0.0, 10.0]))
+        self.assertTrue(estimator.calibrated)
+        self.assertEqual(estimator.v_world, [0.0, 0.0, 10.0])
+
+    def test_atomic_profile_save_reads_back_and_validates(self):
+        profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "calibration.json"
+            loaded = hud.save_json_atomic_verified(
+                path, profile,
+                validator=lambda value: hud.VectorEstimator._valid_profile(value) is not None,
+            )
+            self.assertEqual(loaded, profile)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), profile)
+            self.assertFalse(path.with_name(path.name + ".tmp").exists())
+
+    def test_legacy_calibration_migrates_to_local_data_path(self):
+        profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            local_path = root / "local" / "calibration.json"
+            legacy_path = root / "app" / "calibration.json"
+            legacy_path.parent.mkdir(parents=True)
+            hud.save_json_atomic_verified(legacy_path, profile)
+            with mock.patch.object(hud, "CALIBRATION_FILE", local_path), \
+                 mock.patch.object(hud, "LEGACY_CALIBRATION_FILE", legacy_path):
+                loaded, source, error = hud.FlightVectorHUD._load_calibration_profile()
+            self.assertEqual(loaded, profile)
+            self.assertEqual(Path(source), local_path)
+            self.assertEqual(error, "")
+            self.assertEqual(json.loads(local_path.read_text(encoding="utf-8")), profile)
+
+    def test_lifecycle_state_log_records_transitions_as_jsonl(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "state_transitions.jsonl"
+            logger = hud.LifecycleStateLog(path)
+            logger.write("STATE_TRANSITION", calibration_state="SAVED", vector_state="NEEDS_ALIGNMENT",
+                         detail="profile loaded")
+            logger.write("STATE_TRANSITION", calibration_state="SAVED", vector_state="ACTIVE",
+                         detail="F10 accepted")
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["vector_state"], "NEEDS_ALIGNMENT")
+            self.assertEqual(rows[1]["vector_state"], "ACTIVE")
 
     def test_telemetry_gap_invalidates_direction_until_realigned(self):
         profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}

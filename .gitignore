@@ -8,3 +8,5 @@ dist/
 *.spec
 .DS_Store
 Thumbs.db
+
+state_transitions.jsonl

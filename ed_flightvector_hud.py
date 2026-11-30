@@ -27,7 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.6.1-UNIVERSAL-UX-FIX"
+APP_VERSION = "0.6.2-CALIBRATION-STATE-FIX"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -38,7 +38,13 @@ else:
     APP_DIR = RESOURCE_DIR
 DEFAULT_OFFSETS = RESOURCE_DIR / "offsets_odyssey.json"
 SETTINGS_FILE = APP_DIR / "settings.json"
-CALIBRATION_FILE = APP_DIR / "calibration.json"
+# User data is stored outside the EXE directory so upgrades/rebuilds do not lose it.
+LOCAL_DATA_ROOT = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+USER_DATA_DIR = LOCAL_DATA_ROOT / "ED Flight Vector HUD"
+LOG_DIR = USER_DATA_DIR / "Logs"
+CALIBRATION_FILE = USER_DATA_DIR / "calibration.json"
+LEGACY_CALIBRATION_FILE = APP_DIR / "calibration.json"
+STATE_LOG_FILE = LOG_DIR / "state_transitions.jsonl"
 DEBUG_FILE = APP_DIR / "telemetry_debug.txt"
 
 def write_debug_report(lines: list[str]):
@@ -75,6 +81,56 @@ def save_json(path: Path, data):
         return True
     except Exception:
         return False
+
+
+def save_json_atomic_verified(path: Path, data, validator=None):
+    """Atomically save JSON, reopen it, and optionally validate the read-back value."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    payload = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
+    try:
+        with temporary.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        with path.open("r", encoding="utf-8") as stream:
+            read_back = json.load(stream)
+        if read_back != data:
+            raise ValueError("Содержимое после повторного чтения отличается от записанного")
+        if validator is not None and not validator(read_back):
+            raise ValueError("Файл сохранён, но проверка структуры после чтения не пройдена")
+        return read_back
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+class LifecycleStateLog:
+    """Small JSONL audit trail for calibration/vector state transitions."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+
+    def write(self, event: str, *, calibration_state=None, vector_state=None, detail=""):
+        record = {
+            "timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "event": event,
+            "calibration_state": calibration_state,
+            "vector_state": vector_state,
+            "detail": str(detail)[:1200],
+        }
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock, self.path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+                stream.flush()
+        except Exception:
+            # State logging must never interrupt live telemetry or calibration.
+            pass
 
 
 def parse_offsets_json(path: Path) -> dict[str, list[int]]:
@@ -688,17 +744,30 @@ class VectorEstimator:
         return self.calibration is not None
 
     def set_calibration(self, profile, final_vector=None, last_sample=None):
-        self.calibration = self._valid_profile(profile)
-        if self.calibration is None:
+        """Activate a validated profile; return True only when the estimator accepts it."""
+        validated = self._valid_profile(profile)
+        if validated is None:
+            self.calibration = None
             self.reset()
-            return
-        self.v_world = list(final_vector) if final_vector is not None else None
+            return False
+        vector = None
+        if final_vector is not None:
+            try:
+                candidate = [float(value) for value in final_vector]
+            except (TypeError, ValueError):
+                return False
+            if len(candidate) != 3 or not all(math.isfinite(value) for value in candidate):
+                return False
+            vector = candidate
+        self.calibration = validated
+        self.v_world = vector
         self.last_time = last_sample.timestamp if last_sample is not None else None
         self.last_speed = last_sample.speed if last_sample is not None else 0.0
         self.last_sample = last_sample
         self.direction_state = "КАЛИБРОВКА ГОТОВА" if self.v_world is not None else "НАПРАВЛЕНИЕ НЕ ИЗВЕСТНО • F10"
         self.drift_pct = 0.0
         self.confidence = 100.0 if self.v_world is not None else 0.0
+        return self.calibration is not None
 
     def reset(self):
         self.v_world = None
@@ -732,7 +801,7 @@ class VectorEstimator:
         if not self.calibrated:
             self.last_sample = sample
             self.last_speed = speed
-            return {"speed": speed, "surge": 0.0, "sway": 0.0, "heave": 0.0,
+            return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                     "valid": False, "confidence": 0.0, "drift_pct": 0.0,
                     "state": "КАЛИБРОВКА НЕ ВЫПОЛНЕНА • CTRL+SHIFT+F12"}
 
@@ -744,7 +813,7 @@ class VectorEstimator:
             else:
                 self.last_sample = sample
                 self.last_speed = speed
-                return {"speed": speed, "surge": 0.0, "sway": 0.0, "heave": 0.0,
+                return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": 0.0,
                         "state": "ВЕКТОР НЕ ИНИЦИАЛИЗИРОВАН • ВЫРОВНЯЙ НОС И НАЖМИ F10"}
 
@@ -756,7 +825,7 @@ class VectorEstimator:
             self.last_sample = sample
             self.last_speed = speed
             self.direction_state = "ВРЕМЯ ТЕЛЕМЕТРИИ СБРОШЕНО • НУЖНА ПОВТОРНАЯ ИНИЦИАЛИЗАЦИЯ"
-            return {"speed": speed, "surge": 0.0, "sway": 0.0, "heave": 0.0,
+            return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                     "valid": False, "confidence": 0.0, "drift_pct": 0.0,
                     "state": self.direction_state}
         if dt > 0.30:
@@ -769,7 +838,7 @@ class VectorEstimator:
                 self.last_sample = sample
                 self.last_speed = speed
                 self.direction_state = "РАЗРЫВ ТЕЛЕМЕТРИИ • ВЫРОВНЯЙ НОС И НАЖМИ F10"
-                return {"speed": speed, "surge": 0.0, "sway": 0.0, "heave": 0.0,
+                return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": 0.0,
                         "state": self.direction_state}
         elif dt > 0.0:
@@ -801,7 +870,7 @@ class VectorEstimator:
                 self.last_sample = sample
                 self.last_speed = speed
                 self.direction_state = "НАПРАВЛЕНИЕ НЕ ОПРЕДЕЛЕНО • ВЫРОВНЯЙ НОС И НАЖМИ F10"
-                return {"speed": speed, "surge": 0.0, "sway": 0.0, "heave": 0.0,
+                return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": self.drift_pct,
                         "state": self.direction_state}
 
@@ -817,6 +886,7 @@ class VectorEstimator:
             self.direction_state = "ВЕКТОР РАССЧИТАН • МОДУЛЬ СВЕРЕН СО SPEED"
         return {
             "speed": speed,
+            "vector_speed": _norm3(local_velocity),
             "sway": local_velocity[0],
             "heave": local_velocity[1],
             "surge": local_velocity[2],
@@ -1084,6 +1154,50 @@ class FlightVectorHUD:
     ACCENT2 = "#69c9ff"
     WARN = "#f6c56d"
 
+    @staticmethod
+    def _load_calibration_profile():
+        """Load a valid profile from LocalAppData, migrating the legacy EXE-side file."""
+        errors = []
+        candidates = [CALIBRATION_FILE, LEGACY_CALIBRATION_FILE]
+        for path in candidates:
+            if not path.exists():
+                continue
+            try:
+                with path.open("r", encoding="utf-8") as stream:
+                    data = json.load(stream)
+            except Exception as exc:
+                errors.append(f"{path}: {exc}")
+                continue
+            if VectorEstimator._valid_profile(data) is None:
+                errors.append(f"{path}: неподдерживаемая или повреждённая структура профиля")
+                continue
+            if path != CALIBRATION_FILE:
+                try:
+                    save_json_atomic_verified(
+                        CALIBRATION_FILE, data,
+                        validator=lambda value: VectorEstimator._valid_profile(value) is not None,
+                    )
+                    return data, str(CALIBRATION_FILE), ""
+                except Exception as exc:
+                    # Use the verified legacy file for this run; do not discard a valid profile.
+                    return data, str(path), f"миграция в LocalAppData не выполнена: {exc}"
+            return data, str(path), ""
+        return None, None, "; ".join(errors)
+
+    def _set_lifecycle(self, calibration_state=None, vector_state=None, detail=""):
+        old_cal = getattr(self, "calibration_state", None)
+        old_vec = getattr(self, "vector_state", None)
+        if calibration_state is not None:
+            self.calibration_state = calibration_state
+        if vector_state is not None:
+            self.vector_state = vector_state
+        if old_cal != self.calibration_state or old_vec != self.vector_state:
+            self.state_log.write(
+                "STATE_TRANSITION", calibration_state=self.calibration_state,
+                vector_state=self.vector_state,
+                detail=f"from=({old_cal},{old_vec}) to=({self.calibration_state},{self.vector_state}); {detail}".strip(),
+            )
+
     def __init__(self, demo=False):
         self.settings = DEFAULT_SETTINGS.copy()
         self.settings.update(load_json(SETTINGS_FILE, {}))
@@ -1094,8 +1208,17 @@ class FlightVectorHUD:
             raise
 
         self.demo = demo
-        saved_calibration = load_json(CALIBRATION_FILE, None)
+        USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self.state_log = LifecycleStateLog(STATE_LOG_FILE)
+        saved_calibration, calibration_source, calibration_load_error = self._load_calibration_profile()
         self.estimator = VectorEstimator(saved_calibration, self.settings["angles_degrees"])
+        self.calibration_state = "SAVED" if self.estimator.calibrated else ("INVALID" if calibration_load_error else "MISSING")
+        self.vector_state = "NEEDS_ALIGNMENT" if self.estimator.calibrated else "BLOCKED_CALIBRATION"
+        self.calibration_source = calibration_source or "нет"
+        self.state_log.write(
+            "APP_START", calibration_state=self.calibration_state, vector_state=self.vector_state,
+            detail=f"version={APP_VERSION}; calibration_source={self.calibration_source}; load_error={calibration_load_error or 'none'}"
+        )
         if demo:
             demo_profile = {
                 "schema_version": 2,
@@ -1123,11 +1246,16 @@ class FlightVectorHUD:
                                 highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         self.latest_sample = None
-        self.latest_vector = {"speed": 0.0, "surge": 0.0, "sway": 0.0, "heave": 0.0, "valid": False}
-        self.status = "DEMO • v0.6.1" if demo else "ОЖИДАНИЕ ИГРЫ • v0.6.1"
+        self.latest_vector = {"speed": 0.0, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0, "valid": False}
+        self.status = "DEMO • v0.6.2" if demo else "ОЖИДАНИЕ ИГРЫ • v0.6.2"
         self.notice_text = ""
         self.notice_until = 0.0
-        self.last_calibration_error = ""
+        self.last_calibration_error = calibration_load_error or ""
+        if demo and self.estimator.calibrated:
+            self.calibration_state = "SAVED"
+            self.vector_state = "NEEDS_ALIGNMENT"
+            self.state_log.write("DEMO_PROFILE_ACTIVE", calibration_state=self.calibration_state,
+                                 vector_state=self.vector_state, detail="built-in demo calibration profile")
         self.click_through = bool(self.settings.get("click_through", True))
         self.drag_origin = None
         self.settings_window = None
@@ -1259,9 +1387,13 @@ class FlightVectorHUD:
         """F10: initialize direction along the ship nose (user must align it to drift)."""
         ok = self.estimator.align_to_ship(self.latest_sample)
         if ok:
+            self._set_lifecycle(vector_state="ACTIVE", detail="manual F10 alignment accepted")
             self.status = "ВЕКТОР ВЫРОВНЕН ПО НОСУ • ПРОВЕРЬ НАПРАВЛЕНИЕ ДРЕЙФА"
+            self._show_toast("НАЧАЛЬНОЕ НАПРАВЛЕНИЕ ЗАДАНО", "Нос корабля принят за направление движения. Проверь точность по инерционному дрейфу.", self.ACCENT2)
         else:
+            self._set_lifecycle(vector_state="BLOCKED_CALIBRATION", detail="F10 rejected: no active calibration or sample")
             self.status = "СНАЧАЛА НУЖНА УНИВЕРСАЛЬНАЯ КАЛИБРОВКА • CTRL+SHIFT+F12"
+            self._show_toast("ВЕКТОР НЕ ИНИЦИАЛИЗИРОВАН", "Сначала нужна сохранённая и активная калибровка и свежая телеметрия.", self.WARN)
         self._draw()
 
     def _show_toast(self, title: str, message: str, color: str | None = None, duration_ms: int = 5500):
@@ -1332,48 +1464,92 @@ class FlightVectorHUD:
                 self.settings_calibration_progress = None
 
     def toggle_calibration(self):
-        """Start or finish calibration; every state change gets an explicit visible notice."""
+        """Capture, fit, atomically persist, re-read, and activate a calibration profile."""
         if self.worker.calibration_active:
             samples = self.worker.finish_calibration_capture()
+            self._set_lifecycle(calibration_state="VALIDATING", vector_state="BLOCKED_CALIBRATION",
+                                detail=f"calibration capture finished; samples={len(samples)}")
             self.status = "КАЛИБРОВКА ЗАВЕРШЕНА • ПРОВЕРЯЮ ДАННЫЕ"
             self.notice_text = "CALIBRATION FINISHED • VALIDATING DATA"
             self.notice_until = time.monotonic() + 10.0
             self._update_calibration_controls()
             self._show_toast(
                 "КАЛИБРОВКА ЗАВЕРШЕНА",
-                f"Получено {len(samples)} измерений. Проверяю шесть направлений и качество расчёта…",
-                self.ACCENT2,
-                2200,
+                f"Получено {len(samples)} измерений. Проверяю направления, качество модели и сохранение профиля…",
+                self.ACCENT2, 2200,
             )
             self._draw()
+            previous_profile = self.estimator.calibration
+            previous_vector = list(self.estimator.v_world) if self.estimator.v_world is not None else None
+            previous_sample = self.estimator.last_sample
             try:
                 profile, final_vector = fit_universal_calibration(
                     samples, self.settings.get("angles_degrees", True)
                 )
-                if not save_json(CALIBRATION_FILE, profile):
-                    raise OSError(f"Не удалось сохранить файл калибровки: {CALIBRATION_FILE}")
-                last_sample = samples[-1]
-                self.estimator.set_calibration(profile, final_vector, last_sample)
-                self.latest_sample = last_sample
-                self.latest_vector = self.estimator.update(last_sample)
-                metrics = profile["metrics"]
-                gains = profile["gains_mps2_per_raw"]
-                self.status = f"КАЛИБРОВКА УСПЕШНА • RMSE {metrics['rmse_mps']:.2f} м/с"
-                self.notice_text = f"CALIBRATION SUCCESS • RMSE {metrics['rmse_mps']:.2f} m/s"
+                if not isinstance(final_vector, (list, tuple)) or len(final_vector) != 3:
+                    raise ValueError("Расчётный модуль не вернул трёхкомпонентный начальный вектор")
+                if not all(math.isfinite(float(value)) for value in final_vector):
+                    raise ValueError("Начальный вектор содержит NaN/Inf")
+                read_back = save_json_atomic_verified(
+                    CALIBRATION_FILE, profile,
+                    validator=lambda value: VectorEstimator._valid_profile(value) is not None,
+                )
+                if read_back.get("gains_mps2_per_raw") != profile.get("gains_mps2_per_raw"):
+                    raise ValueError("Проверка файла: коэффициенты после повторного чтения не совпадают")
+                activated = self.estimator.set_calibration(read_back, final_vector, samples[-1])
+                if not activated or not self.estimator.calibrated:
+                    raise RuntimeError("Профиль сохранён, но расчётный модуль его не активировал")
+                self.latest_sample = samples[-1]
+                candidate_vector = self.estimator.update(samples[-1])
+                if not candidate_vector.get("valid", False):
+                    raise RuntimeError(
+                        "Профиль принят, но начальный вектор не активирован: "
+                        + str(candidate_vector.get("state", "неизвестное состояние"))
+                    )
+                self.latest_vector = candidate_vector
+                self.calibration_source = str(CALIBRATION_FILE)
+                self._set_lifecycle(calibration_state="SAVED", vector_state="ACTIVE",
+                                    detail="profile atomically saved, read back, validated, and accepted by estimator")
+                metrics = read_back["metrics"]
+                gains = read_back["gains_mps2_per_raw"]
+                self.status = f"КАЛИБРОВКА АКТИВИРОВАНА • RMSE {metrics['rmse_mps']:.2f} м/с"
+                self.notice_text = f"CALIBRATION VERIFIED • VECTOR ACTIVE • RMSE {metrics['rmse_mps']:.2f} m/s"
                 self.notice_until = time.monotonic() + 12.0
                 self.last_calibration_error = ""
                 details = (
+                    f"Профиль сохранён и повторно прочитан: {CALIBRATION_FILE}\n"
                     f"Surge +/−: {gains['surge_forward']:.2f} / {gains['surge_reverse']:.2f}\n"
                     f"Sway ±: {gains['sway_symmetric']:.2f} • Heave ±: {gains['heave_symmetric']:.2f}\n"
-                    f"RMSE: {metrics['rmse_mps']:.2f} м/с • {metrics['samples']} отсчётов"
+                    f"RMSE: {metrics['rmse_mps']:.2f} м/с • {metrics['samples']} отсчётов\n"
+                    "Расчётный модуль подтвердил активацию профиля и начального вектора."
                 )
-                self._show_toast("КАЛИБРОВКА УСПЕШНО СОХРАНЕНА", details, self.ACCENT, 9000)
+                self._show_toast("КАЛИБРОВКА ПРОВЕРЕНА И АКТИВИРОВАНА", details, self.ACCENT, 11000)
             except Exception as exc:
                 self.last_calibration_error = str(exc)
+                # Roll back the on-disk profile if activation failed after writing the candidate.
+                try:
+                    if previous_profile is not None:
+                        save_json_atomic_verified(
+                            CALIBRATION_FILE, previous_profile,
+                            validator=lambda value: VectorEstimator._valid_profile(value) is not None,
+                        )
+                    else:
+                        CALIBRATION_FILE.unlink(missing_ok=True)
+                except Exception as rollback_exc:
+                    self.last_calibration_error += f"; ошибка отката файла: {rollback_exc}"
+                # Keep the previous working profile active when a new calibration fails.
+                if previous_profile is not None:
+                    self.estimator.set_calibration(previous_profile, previous_vector, previous_sample)
+                    self._set_lifecycle(calibration_state="SAVED", vector_state="NEEDS_ALIGNMENT",
+                                        detail=f"new calibration rejected; previous profile retained: {exc}")
+                else:
+                    self.estimator.set_calibration(None)
+                    self._set_lifecycle(calibration_state="INVALID", vector_state="BLOCKED_CALIBRATION",
+                                        detail=f"calibration failed: {exc}")
                 self.status = f"ОШИБКА КАЛИБРОВКИ • {str(exc)[:26]}"
-                self.notice_text = "CALIBRATION FAILED • OPEN SETTINGS FOR DETAILS"
+                self.notice_text = "CALIBRATION FAILED • PROFILE NOT ACTIVATED"
                 self.notice_until = time.monotonic() + 15.0
-                self._show_toast("КАЛИБРОВКА НЕ УДАЛАСЬ", str(exc), self.WARN, 10000)
+                self._show_toast("КАЛИБРОВКА НЕ ПОДТВЕРЖДЕНА", str(exc), self.WARN, 10000)
             self._update_calibration_controls()
             self._draw()
             return
@@ -1381,7 +1557,7 @@ class FlightVectorHUD:
         if self.latest_sample is None:
             messagebox.showwarning(
                 "Калибровка не начата",
-                "Сначала дождитесь, чтобы HUD получил телеметрию корабля. В верхней строке должна отображаться скорость.",
+                "Сначала дождитесь, чтобы HUD получил телеметрию корабля. В верхней строке должна отображаться GAME SPEED.",
                 parent=self.root,
             )
             return
@@ -1404,15 +1580,16 @@ class FlightVectorHUD:
         self.worker.begin_calibration_capture(self.latest_sample)
         self.estimator.reset()
         self.last_calibration_error = ""
+        self._set_lifecycle(calibration_state="RECORDING", vector_state="BLOCKED_CALIBRATION",
+                            detail="six-axis calibration capture started")
         self.notice_text = "CALIBRATION STARTED • 6 AXIS PULSES"
         self.notice_until = 0.0
         self.status = "КАЛИБРОВКА НАЧАЛАСЬ • ВЫПОЛНИ 6 ИМПУЛЬСОВ"
         self._update_calibration_controls()
         self._show_toast(
             "КАЛИБРОВКА НАЧАЛАСЬ",
-            "Выполни по одному импульсу: вперёд, назад, влево, вправо, вверх, вниз. Используй свои назначенные клавиши ED. Если Shift/Ctrl у тебя отвечают за вверх/вниз — используй их; боковые оси проверяй назначенными клавишами влево/вправо. Отпускай тягу между импульсами. Завершить: Ctrl+Shift+F12.",
-            self.ACCENT2,
-            10000,
+            "Выполни по одному импульсу: вперёд, назад, влево, вправо, вверх, вниз. Используй свои назначенные клавиши ED. Отпускай тягу между импульсами. Завершить: Ctrl+Shift+F12.",
+            self.ACCENT2, 10000,
         )
         self._draw()
 
@@ -1425,12 +1602,18 @@ class FlightVectorHUD:
             return
         self.worker.finish_calibration_capture()
         self.estimator.set_calibration(None)
-        try:
-            CALIBRATION_FILE.unlink(missing_ok=True)
-        except Exception:
-            pass
+        removed_paths = []
+        for path in (CALIBRATION_FILE, LEGACY_CALIBRATION_FILE):
+            try:
+                if path.exists():
+                    path.unlink()
+                    removed_paths.append(str(path))
+            except Exception as exc:
+                self.last_calibration_error = f"Не удалось удалить {path}: {exc}"
+        self._set_lifecycle(calibration_state="MISSING", vector_state="BLOCKED_CALIBRATION",
+                            detail="calibration deleted: " + (", ".join(removed_paths) or "no file found"))
         self.latest_vector = {"speed": self.latest_sample.speed if self.latest_sample else 0.0,
-                              "surge": 0.0, "sway": 0.0, "heave": 0.0, "valid": False}
+                              "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0, "valid": False}
         self.status = "КАЛИБРОВКА УДАЛЕНА • CTRL+SHIFT+F12"
         self.notice_text = "CALIBRATION REMOVED"
         self.notice_until = time.monotonic() + 6.0
@@ -1474,14 +1657,25 @@ class FlightVectorHUD:
                     if self.demo and self.estimator.calibrated and self.estimator.v_world is None:
                         self.estimator.align_to_ship(sample)
                     self.latest_vector = self.estimator.update(sample)
+                    if not self.estimator.calibrated:
+                        missing_state = "INVALID" if self.calibration_state == "INVALID" else "MISSING"
+                        self._set_lifecycle(calibration_state=missing_state, vector_state="BLOCKED_CALIBRATION",
+                                            detail="live sample received without a valid calibration")
+                    elif self.latest_vector.get("valid", False):
+                        self._set_lifecycle(calibration_state="SAVED", vector_state="ACTIVE",
+                                            detail="estimator produced a valid local velocity vector")
+                    else:
+                        self._set_lifecycle(calibration_state="SAVED", vector_state="NEEDS_ALIGNMENT",
+                                            detail=str(self.latest_vector.get("state", "vector not initialized")))
                 else:
-                    # A lost/idle telemetry stream must never leave a stale vector marked LIVE.
+                    # Keep a saved calibration state while reporting telemetry availability separately.
                     self.latest_sample = None
                     self.latest_vector = {
-                        "speed": 0.0, "surge": 0.0, "sway": 0.0, "heave": 0.0,
+                        "speed": 0.0, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": 0.0,
                         "state": status,
                     }
+                    self._set_lifecycle(vector_state="WAITING_TELEMETRY", detail=status)
         except queue.Empty:
             pass
         self._draw()
@@ -1533,7 +1727,7 @@ class FlightVectorHUD:
         c.delete("all")
         c.create_rectangle(0, 0, 840, 385, fill=self.BG, outline=self.PANEL_EDGE, width=1)
         c.create_rectangle(0, 0, 840, 42, fill="#0b1a2a", outline="")
-        self._draw_text(16, 13, "ED  /  FLIGHT VECTOR  •  v0.6.1 UNIVERSAL", self.TEXT, 11, "w", "bold")
+        self._draw_text(16, 13, "ED  /  FLIGHT VECTOR  •  v0.6.2", self.TEXT, 11, "w", "bold")
         self._draw_text(16, 30, "LOCAL SHIP AXES  •  ESTIMATED VELOCITY", self.MUTED, 7, "w")
 
         # Speed is a direct game telemetry value and must remain visible even when
@@ -1552,28 +1746,27 @@ class FlightVectorHUD:
             display_status = self.notice_text
         elif self.latest_sample is None and not self.demo:
             display_status = (self.status or "WAITING FOR GAME")[:38]
-        elif not self.estimator.calibrated:
+        elif self.calibration_state != "SAVED":
             display_status = "CALIBRATION REQUIRED • CTRL+SHIFT+F12"
         elif not vector_valid:
-            display_status = self.latest_vector.get("state", "VECTOR ALIGNMENT REQUIRED")[:38]
+            display_status = "CAL SAVED • VECTOR ALIGNMENT REQUIRED"
         else:
             drift = self.latest_vector.get("drift_pct", 0.0)
-            fit_text = f"SPEED FIT {self.latest_vector.get('confidence', 0):.0f}% • Δ{drift:.1f}%"
-            if "ОСЬ НОСА" in self.latest_vector.get("state", ""):
-                display_status = f"LIVE • NOSE ALIGN • {fit_text}"
-            else:
-                display_status = f"LIVE • {fit_text}"
+            fit_text = f"VECTOR ACTIVE • FIT {self.latest_vector.get('confidence', 0):.0f}% • Δ{drift:.1f}%"
+            display_status = fit_text
         status_color = self.ACCENT if vector_valid else self.WARN
         self._draw_text(600, 14, display_status[:38], status_color, 8, "e", "bold")
         if speed is not None:
-            speed_text = f"SPEED  {speed:,.1f} m/s".replace(",", " ")
+            game_speed_text = f"GAME {speed:,.1f} m/s".replace(",", " ")
         else:
             state_lower = (self.status or "").lower()
             if "ошибка" in state_lower or "read err" in state_lower or "error" in state_lower:
-                speed_text = "SPEED  READ ERROR"
+                game_speed_text = "GAME READ ERROR"
             else:
-                speed_text = "SPEED  WAITING"
-        self._draw_text(600, 29, speed_text, self.TEXT, 9, "e", "bold")
+                game_speed_text = "GAME WAITING"
+        vector_speed = self.latest_vector.get("vector_speed") if vector_valid else None
+        vector_speed_text = f"VECTOR {vector_speed:,.1f}".replace(",", " ") if vector_speed is not None else "VECTOR —"
+        self._draw_text(790, 29, f"{game_speed_text}  |  {vector_speed_text}", self.TEXT, 8, "e", "bold")
         self._draw_text(824, 14, "×", self.MUTED, 13, "e", "bold")
         self._draw_text(824, 30, "EXIT", self.MUTED, 6, "e")
 
@@ -1622,6 +1815,10 @@ class FlightVectorHUD:
                 if existing.winfo_exists():
                     existing.deiconify()
                     existing.lift()
+                    try:
+                        existing.grab_set()
+                    except tk.TclError:
+                        pass
                     existing.focus_force()
                     return
             except tk.TclError:
@@ -1631,6 +1828,7 @@ class FlightVectorHUD:
         if self.click_through:
             self.click_through = False
             self._apply_click_through()
+            self.root.update_idletasks()
             self._draw()
 
         win = tk.Toplevel(self.root)
@@ -1641,6 +1839,12 @@ class FlightVectorHUD:
         win.resizable(True, True)
         win.attributes("-topmost", True)
         win.configure(bg=self.BG)
+        win.lift()
+        try:
+            win.grab_set()
+            win.focus_force()
+        except tk.TclError:
+            pass
         ttk_style = ttk.Style(win)
         try:
             ttk_style.theme_use("clam")
@@ -1650,6 +1854,10 @@ class FlightVectorHUD:
         def close_settings():
             try:
                 if win.winfo_exists():
+                    try:
+                        win.grab_release()
+                    except tk.TclError:
+                        pass
                     win.destroy()
             except tk.TclError:
                 pass
@@ -1672,7 +1880,7 @@ class FlightVectorHUD:
                  font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
         tk.Label(
             win,
-            text=("0.6.1: скорость читается напрямую из игры; три проекции показывают оценённый вектор. "
+            text=("0.6.2: GAME SPEED читается напрямую из игры; VECTOR SPEED рассчитывается отдельно. "
                   "Для направления нужна калибровка и начальная привязка. HUD не использует заранее "
                   "заданные характеристики корабля или ED OMD."),
             bg=self.BG, fg=self.MUTED, justify="left", wraplength=510,
@@ -1683,14 +1891,18 @@ class FlightVectorHUD:
             gains = self.estimator.calibration["gains_mps2_per_raw"]
             metrics = self.estimator.calibration.get("metrics", {})
             cal_text = (
-                "ТЕКУЩАЯ КАЛИБРОВКА СОХРАНЕНА\n"
+                "КАЛИБРОВКА: СОХРАНЕНА И ПРИНЯТА РАСЧЁТНЫМ МОДУЛЕМ\n"
+                f"Вектор: {'АКТИВЕН' if self.vector_state == 'ACTIVE' else 'НУЖНА НАЧАЛЬНАЯ ПРИВЯЗКА'}\n"
                 f"Surge + {gains['surge_forward']:.2f} | Surge − {gains['surge_reverse']:.2f}\n"
                 f"Sway ± {gains['sway_symmetric']:.2f} | Heave ± {gains['heave_symmetric']:.2f}\n"
-                f"RMSE {metrics.get('rmse_mps', 0.0):.2f} м/с • {metrics.get('samples', 0)} измерений"
+                f"RMSE {metrics.get('rmse_mps', 0.0):.2f} м/с • {metrics.get('samples', 0)} измерений\n"
+                f"Файл: {CALIBRATION_FILE}\n"
+                f"Журнал состояний: {STATE_LOG_FILE}"
             )
             cal_color = self.ACCENT
         else:
-            cal_text = "КАЛИБРОВКА ОТСУТСТВУЕТ\nБез неё HUD показывает Speed, но не может надёжно восстановить направление вектора."
+            reason = f"\nПричина: {self.last_calibration_error}" if self.last_calibration_error else ""
+            cal_text = "КАЛИБРОВКА ОТСУТСТВУЕТ ИЛИ НЕ ПРОШЛА ПРОВЕРКУ\nБез неё HUD показывает GAME SPEED, но не рассчитывает вектор." + reason
             cal_color = self.WARN
         if self.last_calibration_error:
             cal_text += "\n\nПоследняя ошибка: " + self.last_calibration_error
