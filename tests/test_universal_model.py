@@ -108,6 +108,35 @@ class UniversalVectorModelTests(unittest.TestCase):
         self.assertAlmostEqual(output["surge"], 0.0, delta=0.05)
         self.assertAlmostEqual(math.sqrt(output["sway"] ** 2 + output["heave"] ** 2 + output["surge"] ** 2), 10.0, delta=1e-6)
 
+
+    def test_calibration_progress_follows_telemetry_axes_not_keyboard_labels(self):
+        worker = hud.TelemetryWorker({}, poll_hz=30, demo=True)
+        timestamp = 0.0
+        sequence = [
+            ("surge", 0.8), ("surge", -0.8),
+            ("sway", 0.8), ("sway", -0.8),
+            ("heave", 0.8), ("heave", -0.8),
+        ]
+        first = hud.TelemetrySample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, timestamp)
+        worker.begin_calibration_capture(first)
+        for axis, value in sequence:
+            for _ in range(10):
+                timestamp += 0.05
+                values = {"surge": 0.0, "sway": 0.0, "heave": 0.0}
+                values[axis] = value
+                sample = hud.TelemetrySample(
+                    0.0, values["sway"], values["heave"], values["surge"],
+                    0.0, 0.0, 0.0, timestamp
+                )
+                worker._capture_calibration_sample(sample)
+        coverage = worker.calibration_axis_coverage()
+        self.assertGreaterEqual(coverage["Surge+"], 0.3)
+        self.assertGreaterEqual(coverage["Surge−"], 0.3)
+        self.assertGreaterEqual(coverage["Sway+"], 0.3)
+        self.assertGreaterEqual(coverage["Sway−"], 0.3)
+        self.assertGreaterEqual(coverage["Heave+"], 0.3)
+        self.assertGreaterEqual(coverage["Heave−"], 0.3)
+
     def test_telemetry_gap_invalidates_direction_until_realigned(self):
         profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
         estimator = hud.VectorEstimator(profile)

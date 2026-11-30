@@ -27,7 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.6-UNIVERSAL-EXPERIMENTAL"
+APP_VERSION = "0.6.1-UNIVERSAL-UX-FIX"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -932,6 +932,24 @@ class TelemetryWorker(threading.Thread):
             duration = (self._calibration_samples[-1].timestamp - self._calibration_samples[0].timestamp) if count > 1 else 0.0
             return count, duration
 
+    def calibration_axis_coverage(self):
+        """Return observed clean-pulse duration for all six signed ship axes."""
+        with self._calibration_lock:
+            samples = list(self._calibration_samples)
+        coverage = {"Surge+": 0.0, "Surge−": 0.0, "Sway+": 0.0,
+                    "Sway−": 0.0, "Heave+": 0.0, "Heave−": 0.0}
+        for previous, current in zip(samples, samples[1:]):
+            dt = current.timestamp - previous.timestamp
+            if dt <= 0.0 or dt > 0.25:
+                continue
+            values = (current.surge, current.sway, current.heave)
+            names = (("Surge+", "Surge−"), ("Sway+", "Sway−"), ("Heave+", "Heave−"))
+            for axis_index, value in enumerate(values):
+                other_values = [abs(values[j]) for j in range(3) if j != axis_index]
+                if abs(value) >= 0.20 and max(other_values) < 0.10:
+                    coverage[names[axis_index][0 if value > 0 else 1]] += dt
+        return coverage
+
     def _capture_calibration_sample(self, sample):
         with self._calibration_lock:
             if self._calibration_active and len(self._calibration_samples) < self._calibration_limit:
@@ -1106,12 +1124,17 @@ class FlightVectorHUD:
         self.canvas.pack(fill="both", expand=True)
         self.latest_sample = None
         self.latest_vector = {"speed": 0.0, "surge": 0.0, "sway": 0.0, "heave": 0.0, "valid": False}
-        self.status = "DEMO • v0.6" if demo else "ОЖИДАНИЕ ИГРЫ • v0.6"
+        self.status = "DEMO • v0.6.1" if demo else "ОЖИДАНИЕ ИГРЫ • v0.6.1"
         self.notice_text = ""
         self.notice_until = 0.0
         self.last_calibration_error = ""
         self.click_through = bool(self.settings.get("click_through", True))
         self.drag_origin = None
+        self.settings_window = None
+        self.settings_calibration_button = None
+        self.settings_calibration_progress = None
+        self._settings_restore_click_through = None
+        self.toast_window = None
         self.hotkey_thread = None
         self.hotkey_thread_id = None
         self._hotkey_stop = threading.Event()
@@ -1143,7 +1166,7 @@ class FlightVectorHUD:
                         ("time", ctypes.c_uint), ("pt", POINT)]
 
         MOD_CONTROL, MOD_SHIFT, WM_HOTKEY = 0x0002, 0x0004, 0x0312
-        VK_F8, VK_F9, VK_F10, VK_F11, VK_F12 = 0x77, 0x78, 0x79, 0x7A, 0x7B
+        VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12 = 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B
         ready = threading.Event()
 
         def loop():
@@ -1153,7 +1176,7 @@ class FlightVectorHUD:
             msg = MSG()
             user32 = ctypes.windll.user32
             registered = []
-            for hotkey_id, vk in ((1, VK_F9), (2, VK_F10), (3, VK_F8), (4, VK_F11), (5, VK_F12)):
+            for hotkey_id, vk in ((1, VK_F9), (2, VK_F10), (3, VK_F8), (4, VK_F11), (5, VK_F12), (6, VK_F7)):
                 if user32.RegisterHotKey(None, hotkey_id, MOD_CONTROL | MOD_SHIFT, vk):
                     registered.append(hotkey_id)
             ready.set()
@@ -1173,6 +1196,8 @@ class FlightVectorHUD:
                         app.root.after(0, app.close)
                     elif hid == 5:
                         app.root.after(0, app.toggle_calibration)
+                    elif hid == 6:
+                        app.root.after(0, app.open_settings)
             for hotkey_id in registered:
                 user32.UnregisterHotKey(None, hotkey_id)
 
@@ -1207,6 +1232,14 @@ class FlightVectorHUD:
             pass
 
     def toggle_click_through(self):
+        if self.settings_window is not None:
+            try:
+                if self.settings_window.winfo_exists():
+                    self.status = "ЗАКРОЙТЕ НАСТРОЙКИ ПЕРЕД СМЕНОЙ CLICK-THROUGH"
+                    self._draw()
+                    return
+            except tk.TclError:
+                self.settings_window = None
         self.click_through = not self.click_through
         self.settings["click_through"] = self.click_through
         self._apply_click_through()
@@ -1231,10 +1264,88 @@ class FlightVectorHUD:
             self.status = "СНАЧАЛА НУЖНА УНИВЕРСАЛЬНАЯ КАЛИБРОВКА • CTRL+SHIFT+F12"
         self._draw()
 
+    def _show_toast(self, title: str, message: str, color: str | None = None, duration_ms: int = 5500):
+        """Show a non-modal, always-on-top confirmation without blocking telemetry capture."""
+        try:
+            if self.toast_window is not None and self.toast_window.winfo_exists():
+                self.toast_window.destroy()
+        except tk.TclError:
+            pass
+        try:
+            toast = tk.Toplevel(self.root)
+            toast.overrideredirect(True)
+            toast.attributes("-topmost", True)
+            toast.configure(bg="#0b1a2a")
+            accent = color or self.ACCENT
+            frame = tk.Frame(toast, bg="#0b1a2a", highlightbackground=accent, highlightthickness=2)
+            frame.pack(fill="both", expand=True)
+            tk.Label(frame, text=title, bg="#0b1a2a", fg=accent,
+                     font=("Segoe UI", 12, "bold"), anchor="w").pack(fill="x", padx=14, pady=(10, 3))
+            tk.Label(frame, text=message, bg="#0b1a2a", fg=self.TEXT,
+                     font=("Segoe UI", 9), justify="left", wraplength=430,
+                     anchor="w").pack(fill="x", padx=14, pady=(0, 10))
+            self.root.update_idletasks()
+            x = self.root.winfo_rootx() + max(10, (self.root.winfo_width() - 460) // 2)
+            y = self.root.winfo_rooty() + 48
+            toast.geometry(f"460x104+{x}+{y}")
+            self.toast_window = toast
+            toast.after(duration_ms, lambda w=toast: self._close_toast(w))
+        except Exception:
+            # The persistent status banner below remains the fallback notification.
+            self.toast_window = None
+
+    def _close_toast(self, window):
+        try:
+            if window.winfo_exists():
+                window.destroy()
+        except tk.TclError:
+            pass
+        if self.toast_window is window:
+            self.toast_window = None
+
+    def _update_calibration_controls(self):
+        active = self.worker.calibration_active
+        if self.settings_calibration_button is not None:
+            try:
+                self.settings_calibration_button.configure(
+                    text="Завершить и сохранить калибровку" if active else "Начать калибровку"
+                )
+            except tk.TclError:
+                self.settings_calibration_button = None
+        if self.settings_calibration_progress is not None:
+            try:
+                if active:
+                    count, duration = self.worker.calibration_progress()
+                    coverage = self.worker.calibration_axis_coverage()
+                    short = "  ".join(f"{key} {value:.1f}s" for key, value in coverage.items())
+                    self.settings_calibration_progress.configure(
+                        text=f"Запись идёт: {duration:.1f} с • {count} отсчётов\n{short}"
+                    )
+                elif self.estimator.calibrated:
+                    metrics = self.estimator.calibration.get("metrics", {})
+                    self.settings_calibration_progress.configure(
+                        text=f"Калибровка сохранена • RMSE {metrics.get('rmse_mps', 0.0):.2f} м/с"
+                    )
+                else:
+                    self.settings_calibration_progress.configure(text="Калибровка ещё не выполнена")
+            except tk.TclError:
+                self.settings_calibration_progress = None
+
     def toggle_calibration(self):
-        """Ctrl+Shift+F12: start/finish an in-game, current-build calibration."""
+        """Start or finish calibration; every state change gets an explicit visible notice."""
         if self.worker.calibration_active:
             samples = self.worker.finish_calibration_capture()
+            self.status = "КАЛИБРОВКА ЗАВЕРШЕНА • ПРОВЕРЯЮ ДАННЫЕ"
+            self.notice_text = "CALIBRATION FINISHED • VALIDATING DATA"
+            self.notice_until = time.monotonic() + 10.0
+            self._update_calibration_controls()
+            self._show_toast(
+                "КАЛИБРОВКА ЗАВЕРШЕНА",
+                f"Получено {len(samples)} измерений. Проверяю шесть направлений и качество расчёта…",
+                self.ACCENT2,
+                2200,
+            )
+            self._draw()
             try:
                 profile, final_vector = fit_universal_calibration(
                     samples, self.settings.get("angles_degrees", True)
@@ -1247,42 +1358,62 @@ class FlightVectorHUD:
                 self.latest_vector = self.estimator.update(last_sample)
                 metrics = profile["metrics"]
                 gains = profile["gains_mps2_per_raw"]
-                self.status = f"КАЛИБРОВКА ГОТОВА • RMSE {metrics['rmse_mps']:.2f} м/с"
-                self.notice_text = f"CALIBRATION SAVED • RMSE {metrics['rmse_mps']:.2f} m/s"
-                self.notice_until = time.monotonic() + 8.0
+                self.status = f"КАЛИБРОВКА УСПЕШНА • RMSE {metrics['rmse_mps']:.2f} м/с"
+                self.notice_text = f"CALIBRATION SUCCESS • RMSE {metrics['rmse_mps']:.2f} m/s"
+                self.notice_until = time.monotonic() + 12.0
                 self.last_calibration_error = ""
+                details = (
+                    f"Surge +/−: {gains['surge_forward']:.2f} / {gains['surge_reverse']:.2f}\n"
+                    f"Sway ±: {gains['sway_symmetric']:.2f} • Heave ±: {gains['heave_symmetric']:.2f}\n"
+                    f"RMSE: {metrics['rmse_mps']:.2f} м/с • {metrics['samples']} отсчётов"
+                )
+                self._show_toast("КАЛИБРОВКА УСПЕШНО СОХРАНЕНА", details, self.ACCENT, 9000)
             except Exception as exc:
                 self.last_calibration_error = str(exc)
                 self.status = f"ОШИБКА КАЛИБРОВКИ • {str(exc)[:26]}"
-                self.notice_text = "CALIBRATION FAILED • SEE SETTINGS"
-                self.notice_until = time.monotonic() + 10.0
+                self.notice_text = "CALIBRATION FAILED • OPEN SETTINGS FOR DETAILS"
+                self.notice_until = time.monotonic() + 15.0
+                self._show_toast("КАЛИБРОВКА НЕ УДАЛАСЬ", str(exc), self.WARN, 10000)
+            self._update_calibration_controls()
             self._draw()
             return
 
         if self.latest_sample is None:
-            messagebox.showwarning("Калибровка", "Сначала дождитесь подключения к кораблю в игре.", parent=self.root)
+            messagebox.showwarning(
+                "Калибровка не начата",
+                "Сначала дождитесь, чтобы HUD получил телеметрию корабля. В верхней строке должна отображаться скорость.",
+                parent=self.root,
+            )
             return
         if self.latest_sample.speed > 0.75:
             messagebox.showwarning(
-                "Калибровка",
-                f"Начните калибровку практически с нулевой скорости.\nТекущая скорость: {self.latest_sample.speed:.2f} м/с.",
+                "Калибровка не начата",
+                f"Для начала калибровки нужна почти нулевая скорость (до 0,75 м/с).\nСейчас: {self.latest_sample.speed:.2f} м/с.",
                 parent=self.root,
             )
             return
         if any(abs(value) > 0.10 for value in
                (self.latest_sample.surge, self.latest_sample.sway, self.latest_sample.heave)):
             messagebox.showwarning(
-                "Калибровка",
-                "Отпустите тягу по всем осям и дождитесь нулевых показаний ускорения.",
+                "Калибровка не начата",
+                "Отпусти тягу по всем осям и дождись, пока показания ускорений станут почти нулевыми.",
                 parent=self.root,
             )
             return
+
         self.worker.begin_calibration_capture(self.latest_sample)
         self.estimator.reset()
         self.last_calibration_error = ""
-        self.notice_text = "CALIBRATION CAPTURING • FA OFF • 6 AXIS PULSES"
-        self.notice_until = 0.0  # keep the notice until calibration ends
-        self.status = "КАЛИБРОВКА ЗАПИСЫВАЕТСЯ • ИМПУЛЬСЫ ПО ОДНОЙ ОСИ"
+        self.notice_text = "CALIBRATION STARTED • 6 AXIS PULSES"
+        self.notice_until = 0.0
+        self.status = "КАЛИБРОВКА НАЧАЛАСЬ • ВЫПОЛНИ 6 ИМПУЛЬСОВ"
+        self._update_calibration_controls()
+        self._show_toast(
+            "КАЛИБРОВКА НАЧАЛАСЬ",
+            "Выполни по одному импульсу: вперёд, назад, влево, вправо, вверх, вниз. Используй свои назначенные клавиши ED. Если Shift/Ctrl у тебя отвечают за вверх/вниз — используй их; боковые оси проверяй назначенными клавишами влево/вправо. Отпускай тягу между импульсами. Завершить: Ctrl+Shift+F12.",
+            self.ACCENT2,
+            10000,
+        )
         self._draw()
 
     def clear_calibration(self):
@@ -1301,6 +1432,10 @@ class FlightVectorHUD:
         self.latest_vector = {"speed": self.latest_sample.speed if self.latest_sample else 0.0,
                               "surge": 0.0, "sway": 0.0, "heave": 0.0, "valid": False}
         self.status = "КАЛИБРОВКА УДАЛЕНА • CTRL+SHIFT+F12"
+        self.notice_text = "CALIBRATION REMOVED"
+        self.notice_until = time.monotonic() + 6.0
+        self._show_toast("КАЛИБРОВКА УДАЛЕНА", "Для расчёта направления скорости потребуется новая калибровка.", self.WARN)
+        self._update_calibration_controls()
         self._draw()
 
     def _drag_start(self, event):
@@ -1398,10 +1533,12 @@ class FlightVectorHUD:
         c.delete("all")
         c.create_rectangle(0, 0, 840, 385, fill=self.BG, outline=self.PANEL_EDGE, width=1)
         c.create_rectangle(0, 0, 840, 42, fill="#0b1a2a", outline="")
-        self._draw_text(16, 13, "ED  /  FLIGHT VECTOR  •  v0.6 UNIVERSAL", self.TEXT, 11, "w", "bold")
+        self._draw_text(16, 13, "ED  /  FLIGHT VECTOR  •  v0.6.1 UNIVERSAL", self.TEXT, 11, "w", "bold")
         self._draw_text(16, 30, "LOCAL SHIP AXES  •  ESTIMATED VELOCITY", self.MUTED, 7, "w")
 
-        speed = self.latest_vector.get("speed", 0.0)
+        # Speed is a direct game telemetry value and must remain visible even when
+        # the reconstructed vector is not yet calibrated or aligned.
+        speed = self.latest_sample.speed if self.latest_sample is not None else None
         sway = self.latest_vector.get("sway", 0.0)
         heave = self.latest_vector.get("heave", 0.0)
         surge = self.latest_vector.get("surge", 0.0)
@@ -1428,7 +1565,14 @@ class FlightVectorHUD:
                 display_status = f"LIVE • {fit_text}"
         status_color = self.ACCENT if vector_valid else self.WARN
         self._draw_text(600, 14, display_status[:38], status_color, 8, "e", "bold")
-        speed_text = f"SPEED  {speed:,.1f} m/s".replace(",", " ") if (self.latest_sample is not None or self.demo) else "SPEED  —"
+        if speed is not None:
+            speed_text = f"SPEED  {speed:,.1f} m/s".replace(",", " ")
+        else:
+            state_lower = (self.status or "").lower()
+            if "ошибка" in state_lower or "read err" in state_lower or "error" in state_lower:
+                speed_text = "SPEED  READ ERROR"
+            else:
+                speed_text = "SPEED  WAITING"
         self._draw_text(600, 29, speed_text, self.TEXT, 9, "e", "bold")
         self._draw_text(824, 14, "×", self.MUTED, 13, "e", "bold")
         self._draw_text(824, 30, "EXIT", self.MUTED, 6, "e")
@@ -1455,8 +1599,9 @@ class FlightVectorHUD:
             self._draw_text(24, 327, "SURGE  —", self.WARN, 9, "w", "bold")
             self._draw_text(245, 327, "SWAY  —", self.WARN, 9, "w", "bold")
             self._draw_text(450, 327, "HEAVE  —", self.WARN, 9, "w", "bold")
+        self._update_calibration_controls()
         mode = "CLICK-THROUGH: ON" if self.click_through else "CLICK-THROUGH: OFF"
-        self._draw_text(24, 354, "Ctrl+Shift+F9 click-through • F10 align • Ctrl+Shift+F12 calibrate • F8 hide • F11 exit",
+        self._draw_text(24, 354, "Ctrl+Shift+F7 Settings • +F9 Click • +F10 Align • +F12 Calibrate • +F8 Hide • +F11 Exit",
                         self.MUTED, 7, "w")
         self._draw_text(816, 354, mode, self.ACCENT if self.click_through else self.WARN,
                         8, "e", "bold")
@@ -1470,12 +1615,30 @@ class FlightVectorHUD:
             self._draw_text(823, 21, "×", self.TEXT, 12, weight="bold")
 
     def open_settings(self):
+        # Settings must be reachable even while the overlay is click-through.
+        existing = self.settings_window
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except tk.TclError:
+                self.settings_window = None
+
+        self._settings_restore_click_through = self.click_through
         if self.click_through:
-            return
+            self.click_through = False
+            self._apply_click_through()
+            self._draw()
+
         win = tk.Toplevel(self.root)
-        win.title("Настройки ED Flight Vector HUD 0.6")
-        win.geometry("480x430+160+160")
-        win.resizable(False, False)
+        self.settings_window = win
+        win.title(f"Настройки ED Flight Vector HUD {APP_VERSION}")
+        win.geometry("560x650+160+100")
+        win.minsize(520, 600)
+        win.resizable(True, True)
         win.attributes("-topmost", True)
         win.configure(bg=self.BG)
         ttk_style = ttk.Style(win)
@@ -1484,14 +1647,35 @@ class FlightVectorHUD:
         except tk.TclError:
             pass
 
-        tk.Label(win, text="УНИВЕРСАЛЬНЫЙ ВЕКТОР СКОРОСТИ", bg=self.BG, fg=self.TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
+        def close_settings():
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
+            if self.settings_window is win:
+                self.settings_window = None
+            self.settings_calibration_button = None
+            self.settings_calibration_progress = None
+            restore = self._settings_restore_click_through
+            self._settings_restore_click_through = None
+            if restore is not None:
+                self.click_through = bool(restore)
+                self.settings["click_through"] = self.click_through
+                self._apply_click_through()
+            self._draw()
+
+        win.protocol("WM_DELETE_WINDOW", close_settings)
+        win.bind("<Escape>", lambda _event: close_settings())
+
+        tk.Label(win, text="УПРАВЛЕНИЕ ED FLIGHT VECTOR HUD", bg=self.BG, fg=self.TEXT,
+                 font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
         tk.Label(
             win,
-            text=("HUD не использует характеристики ED OMD или заранее заданные профили кораблей. "
-                  "Масштабы ускорений определяются по Speed текущего корабля. После смены корабля "
-                  "или конфигурации калибровку нужно повторить. Преобразование углов в 0.6 экспериментальное."),
-            bg=self.BG, fg=self.MUTED, justify="left", wraplength=440,
+            text=("0.6.1: скорость читается напрямую из игры; три проекции показывают оценённый вектор. "
+                  "Для направления нужна калибровка и начальная привязка. HUD не использует заранее "
+                  "заданные характеристики корабля или ED OMD."),
+            bg=self.BG, fg=self.MUTED, justify="left", wraplength=510,
             font=("Segoe UI", 9),
         ).pack(anchor="w", padx=18, pady=(0, 10))
 
@@ -1499,14 +1683,14 @@ class FlightVectorHUD:
             gains = self.estimator.calibration["gains_mps2_per_raw"]
             metrics = self.estimator.calibration.get("metrics", {})
             cal_text = (
-                "Текущая калибровка:\n"
+                "ТЕКУЩАЯ КАЛИБРОВКА СОХРАНЕНА\n"
                 f"Surge + {gains['surge_forward']:.2f} | Surge − {gains['surge_reverse']:.2f}\n"
                 f"Sway ± {gains['sway_symmetric']:.2f} | Heave ± {gains['heave_symmetric']:.2f}\n"
                 f"RMSE {metrics.get('rmse_mps', 0.0):.2f} м/с • {metrics.get('samples', 0)} измерений"
             )
             cal_color = self.ACCENT
         else:
-            cal_text = "Калибровка отсутствует. Без неё направление скорости не рассчитывается."
+            cal_text = "КАЛИБРОВКА ОТСУТСТВУЕТ\nБез неё HUD показывает Speed, но не может надёжно восстановить направление вектора."
             cal_color = self.WARN
         if self.last_calibration_error:
             cal_text += "\n\nПоследняя ошибка: " + self.last_calibration_error
@@ -1515,23 +1699,37 @@ class FlightVectorHUD:
 
         tk.Label(
             win,
-            text=("Процедура: в открытом космосе остановите корабль (Speed ≤ 0,75 м/с), "
-                  "включите FA Off, нажмите Ctrl+Shift+F12, затем по 1–2 с отдельно дайте тягу "
-                  "вперёд, назад, влево, вправо, вверх и вниз. Отпускайте ось между импульсами. "
-                  "Не вращайте корабль, не используйте Boost и не совмещайте оси. "
-                  "После шестого импульса нажмите Ctrl+Shift+F12 ещё раз."),
-            bg=self.BG, fg=self.TEXT, justify="left", wraplength=440,
+            text=("КАК КАЛИБРОВАТЬ: в открытом космосе почти остановись (Speed ≤ 0,75 м/с), "
+                  "включи FA Off и нажми «Начать калибровку». Затем коротко и ПО ОДНОЙ оси "
+                  "нажми свои игровые клавиши: вперёд, назад, влево, вправо, вверх, вниз. "
+                  "Назначение клавиш не важно: HUD определяет ось по фактической телеметрии. "
+                  "Если Shift/Ctrl у тебя настроены на вертикальную тягу, используй их для вверх/вниз. "
+                  "Для боковой тяги используй свои клавиши влево/вправо. Не вращай корабль и не используй Boost. "
+                  "После шести импульсов нажми «Завершить и сохранить калибровку»."),
+            bg=self.BG, fg=self.TEXT, justify="left", wraplength=510,
             font=("Segoe UI", 9),
         ).pack(anchor="w", padx=18, pady=(8, 10))
 
         row = tk.Frame(win, bg=self.BG)
         row.pack(fill="x", padx=18, pady=4)
-        tk.Button(row, text="Начать / завершить калибровку (Ctrl+Shift+F12)", command=self.toggle_calibration,
-                  bg=self.ACCENT, fg="#06121a", activebackground="#8af0d0", relief="flat",
-                  padx=10, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", fill="x", expand=True)
-        tk.Button(row, text="Удалить калибровку", command=self.clear_calibration,
-                  bg="#4a2630", fg=self.TEXT, activebackground="#713543", relief="flat",
-                  padx=10, pady=8, font=("Segoe UI", 9)).pack(side="left", padx=(8, 0))
+        self.settings_calibration_button = tk.Button(
+            row, text="Начать калибровку", command=self.toggle_calibration,
+            bg=self.ACCENT, fg="#06121a", activebackground="#8af0d0", relief="flat",
+            padx=10, pady=9, font=("Segoe UI", 9, "bold")
+        )
+        self.settings_calibration_button.pack(side="left", fill="x", expand=True)
+        tk.Button(
+            row, text="Удалить калибровку", command=self.clear_calibration,
+            bg="#4a2630", fg=self.TEXT, activebackground="#713543", relief="flat",
+            padx=10, pady=9, font=("Segoe UI", 9)
+        ).pack(side="left", padx=(8, 0))
+
+        self.settings_calibration_progress = tk.Label(
+            win, text="", bg="#0b1a2a", fg=self.ACCENT2,
+            justify="left", anchor="w", font=("Segoe UI", 8), padx=10, pady=7
+        )
+        self.settings_calibration_progress.pack(fill="x", padx=18, pady=(4, 8))
+        self._update_calibration_controls()
 
         range_var = tk.DoubleVar(value=float(self.settings["display_range"]))
         alpha_var = tk.DoubleVar(value=float(self.settings["alpha"]))
@@ -1545,7 +1743,7 @@ class FlightVectorHUD:
                      orient="horizontal", variable=var, showvalue=True,
                      bg=self.BG, fg=self.TEXT, troughcolor="#1b354b",
                      highlightthickness=0, activebackground=self.ACCENT,
-                     length=420).pack(fill="x")
+                     length=480).pack(fill="x")
 
         add_slider("Диапазон проекций (м/с)", range_var, 100, 5000, 50)
         add_slider("Прозрачность окна", alpha_var, 0.55, 1.0, 0.01)
@@ -1560,7 +1758,7 @@ class FlightVectorHUD:
                 self.offsets = offsets
                 self.worker.set_offsets(offsets)
                 self.estimator.reset()
-                messagebox.showinfo("Offsets загружены", "Цепочки Odyssey успешно импортированы.", parent=win)
+                messagebox.showinfo("Offsets загружены", "Цепочки Odyssey успешно импортированы.\nКалибровка вектора сброшена — выполните её заново.", parent=win)
             except Exception as exc:
                 messagebox.showerror("Ошибка XML", str(exc), parent=win)
 
@@ -1575,19 +1773,21 @@ class FlightVectorHUD:
                 self.root.attributes("-alpha", self.settings["alpha"])
             except tk.TclError:
                 pass
-            save_json(SETTINGS_FILE, self.settings)
-            win.destroy()
-            self._draw()
+            if not save_json(SETTINGS_FILE, self.settings):
+                messagebox.showerror("Ошибка сохранения", f"Не удалось сохранить настройки: {SETTINGS_FILE}", parent=win)
+                return
+            close_settings()
 
         tk.Button(win, text="Сохранить настройки", command=save_close, bg=self.ACCENT,
                   fg="#06121a", activebackground="#8af0d0", relief="flat",
-                  padx=24, pady=7, font=("Segoe UI", 9, "bold")).pack(side="bottom", pady=10)
+                  padx=24, pady=8, font=("Segoe UI", 9, "bold")).pack(side="bottom", pady=12)
 
     def close(self):
         if self._closed:
             return
         self._closed = True
-        self.settings["click_through"] = self.click_through
+        restore_click = self._settings_restore_click_through
+        self.settings["click_through"] = bool(restore_click) if restore_click is not None else self.click_through
         save_json(SETTINGS_FILE, self.settings)
         self.worker.stop()
         self._hotkey_stop.set()
