@@ -1,4 +1,7 @@
 ED Flight Vector HUD
-Version: 0.7.3-LIVE-LOOP-WATCHDOG
-Package: source + tests + Windows build workflow
-Windows EXE is produced by GitHub Actions; no prebuilt EXE is included.
+Version: 0.7.4-ALIGNMENT-GUARD
+Build target: Windows 10/11 x64
+Telemetry source: read-only EliteDangerous64.exe process memory + local Journal/Status files
+
+0.7.4 fixes manual vector alignment validation, immediately publishes the aligned vector,
+hides vector values when telemetry is stale, and prevents multiple HUD instances.

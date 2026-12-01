@@ -1,0 +1,22 @@
+ED Flight Vector HUD 0.7.4 — test report
+
+Automated tests: 34/34 PASS
+- F10 rejects missing sample
+- F10 rejects stale sample (>0.35 s)
+- F10 rejects stopped telemetry worker
+- F10 rejects zero/near-zero speed
+- F10 success immediately materializes valid local X/Y/Z velocity
+- F10 success/rejection is recorded in lifecycle log
+- Single-instance mutex rejects a second process
+- Single-instance mutex handle is retained and released correctly
+- Existing live-loop fault recovery tests
+- Existing process-discovery, ship-state, and vector-estimator tests
+
+Python syntax compilation: PASS
+Tk GUI smoke test under Xvfb: PASS (UI about 29.7 Hz; demo RX/Δ advancing)
+Synthetic in-window F10 test: PASS (fresh sample accepted; initial X/Y/Z vector materialized immediately)
+Synthetic rotation test: PASS (body-frame X/Y/Z changed after simulated yaw and attitude motion)
+ZIP integrity: PASS (final source archive tested with unzip -t)
+
+Environment limitation:
+The automated runtime tests use synthetic telemetry in the local test environment. They do not execute against EliteDangerous64.exe on the user's Windows PC. A live Windows game test is still required to verify process-memory offsets and in-game vector response.

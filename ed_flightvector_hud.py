@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.3-LIVE-LOOP-WATCHDOG"
+APP_VERSION = "0.7.4-ALIGNMENT-GUARD"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -49,6 +49,81 @@ LOG_DIR = USER_DATA_DIR / "Logs"
 STATE_LOG_FILE = LOG_DIR / "state_transitions.jsonl"
 DEBUG_FILE = APP_DIR / "telemetry_debug.txt"
 UI_DEBUG_FILE = APP_DIR / "ui_loop_debug.txt"
+
+# The UI marks telemetry stale after 250 ms. Manual alignment uses a slightly
+# wider window to tolerate one delayed frame, but never accepts old samples.
+LIVE_SAMPLE_TIMEOUT_S = 0.25
+ALIGNMENT_SAMPLE_MAX_AGE_S = 0.35
+SINGLE_INSTANCE_MUTEX = r"Local\ED_Flight_Vector_HUD_Single_Instance"
+
+def acquire_single_instance_mutex(kernel32=None, last_error_getter=None):
+    """Return (acquired, keeper). A named mutex prevents overlapping HUD windows.
+
+    `kernel32` and `last_error_getter` are injectable so the ownership logic can
+    be tested off-Windows without creating a real desktop process.
+    """
+    if kernel32 is None:
+        if os.name != "nt":
+            return True, None
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    create_mutex = kernel32.CreateMutexW
+    close_handle = kernel32.CloseHandle
+    try:
+        create_mutex.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        create_mutex.restype = ctypes.c_void_p
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+    except (AttributeError, TypeError):
+        # Fake API objects used by unit tests do not expose ctypes prototypes.
+        pass
+
+    if last_error_getter is None:
+        last_error_getter = ctypes.get_last_error if os.name == "nt" else (lambda: 0)
+
+    if os.name == "nt":
+        ctypes.set_last_error(0)
+    handle = create_mutex(None, False, SINGLE_INSTANCE_MUTEX)
+    if not handle:
+        error = last_error_getter()
+        raise OSError(error, "Не удалось создать mutex единственного экземпляра HUD")
+
+    ERROR_ALREADY_EXISTS = 183
+    if last_error_getter() == ERROR_ALREADY_EXISTS:
+        close_handle(handle)
+        return False, None
+
+    # Keep both the DLL object and handle alive until the main loop exits.
+    return True, (kernel32, handle)
+
+
+def find_other_hud_exe_processes(tasklist_output: str, current_pid: int) -> list[int]:
+    """Find older EXE instances that predate the named-mutex safeguard."""
+    found = []
+    try:
+        rows = csv.reader(io.StringIO(tasklist_output or ""))
+        for row in rows:
+            if len(row) < 2 or row[0].strip().strip('"').lower() != "ed_flightvector_hud.exe":
+                continue
+            pid_text = row[1].strip().replace(",", "")
+            if pid_text.isdigit():
+                pid = int(pid_text)
+                if pid > 0 and pid != int(current_pid) and pid not in found:
+                    found.append(pid)
+    except Exception:
+        pass
+    return found
+
+
+def release_single_instance_mutex(keeper):
+    if not keeper:
+        return
+    kernel32, handle = keeper
+    try:
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
 
 def write_debug_report(lines: list[str]):
     """Overwrite a compact diagnostic report beside the EXE; never write to the game."""
@@ -1356,6 +1431,7 @@ class TelemetryWorker(threading.Thread):
                             debug_lines = self.source.diagnostics()
                             debug_lines.extend(format_ship_context_debug(self.ship_state))
                             debug_lines.extend([
+                                f"HUD App PID: {os.getpid()}",
                                 f"Worker samples: {self.sample_count}",
                                 f"Worker loops: {self.iteration_count}",
                                 f"Changed values total: {self.value_change_count}",
@@ -1604,6 +1680,11 @@ class FlightVectorHUD:
         self.ui_error = ""
         self.ui_last_error_time = 0.0
         self.last_ui_debug_write = 0.0
+        self.last_alignment_status = "NOT_ATTEMPTED"
+        self.last_alignment_time = 0.0
+        self.last_alignment_sample_age = None
+        self.last_alignment_speed = None
+        self.last_alignment_detail = ""
         self._build_bindings()
         self.worker.start()
         self.root.after(30, self._poll_queue)
@@ -1721,17 +1802,124 @@ class FlightVectorHUD:
             pass
 
     def reset_vector(self):
-        """F10: initialize direction along the ship nose (user must align it to drift)."""
-        ok = self.estimator.align_to_ship(self.latest_sample)
-        if ok:
-            self._set_lifecycle(vector_state="ACTIVE", detail="manual F10 alignment accepted")
-            self.status = "ВЕКТОР ВЫРОВНЕН ПО НОСУ • ПРОВЕРЬ НАПРАВЛЕНИЕ ДРЕЙФА"
-            self._show_toast("НАЧАЛЬНОЕ НАПРАВЛЕНИЕ ЗАДАНО", "Нос корабля принят за направление движения. Проверь точность по инерционному дрейфу.", self.ACCENT2)
-        else:
-            self._set_lifecycle(vector_state="BLOCKED_CALIBRATION", detail="F10 rejected: no active calibration or sample")
-            self.status = "СНАЧАЛА НУЖНА УНИВЕРСАЛЬНАЯ КАЛИБРОВКА • CTRL+SHIFT+F12"
-            self._show_toast("ВЕКТОР НЕ ИНИЦИАЛИЗИРОВАН", "Сначала нужна сохранённая и активная калибровка и свежая телеметрия.", self.WARN)
+        """F10: align the estimator only to a fresh, live, non-zero-speed sample."""
+        now = time.monotonic()
+        sample = self.latest_sample
+        worker_alive = bool(getattr(self.worker, "is_alive", lambda: False)())
+        sample_age = max(0.0, now - sample.timestamp) if sample is not None else None
+        sample_speed = float(sample.speed) if sample is not None else None
+        source = getattr(self.worker, "source", None)
+        source_pid = getattr(source, "pid", None) if source is not None else None
+
+        def reject(reason, title, message, lifecycle_state=None):
+            self.last_alignment_status = "REJECTED"
+            self.last_alignment_time = now
+            self.last_alignment_sample_age = sample_age
+            self.last_alignment_speed = sample_speed
+            self.last_alignment_detail = reason
+            if lifecycle_state is None:
+                if not self.estimator.calibrated:
+                    lifecycle_state = "BLOCKED_CALIBRATION"
+                elif self.latest_vector.get("valid", False):
+                    lifecycle_state = self.vector_state
+                else:
+                    lifecycle_state = "NEEDS_ALIGNMENT"
+            self._set_lifecycle(vector_state=lifecycle_state, detail=f"manual F10 alignment rejected: {reason}")
+            self.status = reason
+            self.state_log.write(
+                "MANUAL_ALIGNMENT_REJECTED", calibration_state=self.calibration_state,
+                vector_state=self.vector_state,
+                detail=(f"reason={reason}; pid={source_pid}; worker_alive={worker_alive}; "
+                        f"sample_age_s={sample_age}; speed_mps={sample_speed}; "
+                        f"rx={getattr(self.worker, 'sample_count', 0)}"),
+            )
+            self._show_toast(title, message, self.WARN)
+            self._draw()
+            return False
+
+        if not self.estimator.calibrated:
+            return reject(
+                "НЕТ АКТИВНОГО ПРОФИЛЯ КАЛИБРОВКИ",
+                "ПРИВЯЗКА НЕ ВЫПОЛНЕНА",
+                "Для этого корабля и комплектации сначала нужна сохранённая калибровка. Повторно калибровать уже сохранённый профиль не требуется.",
+                "BLOCKED_CALIBRATION",
+            )
+        if not worker_alive:
+            return reject(
+                "ПОТОК ТЕЛЕМЕТРИИ ОСТАНОВЛЕН",
+                "ПРИВЯЗКА НЕ ВЫПОЛНЕНА",
+                "Поток чтения Elite Dangerous не работает. Сначала восстанови LIVE-подключение.",
+            )
+        if sample is None:
+            return reject(
+                "НЕТ ПОЛУЧЕННЫХ ДАННЫХ ТЕЛЕМЕТРИИ",
+                "ПРИВЯЗКА НЕ ВЫПОЛНЕНА",
+                "HUD ещё не получил ни одного образца из игры. Привязка не выполнялась.",
+            )
+        if sample_age is None or sample_age > ALIGNMENT_SAMPLE_MAX_AGE_S:
+            age_text = "неизвестен" if sample_age is None else f"{sample_age:.2f} с"
+            return reject(
+                f"ТЕЛЕМЕТРИЯ УСТАРЕЛА ({age_text})",
+                "ПРИВЯЗКА НЕ ВЫПОЛНЕНА",
+                f"Последнее измерение старше {ALIGNMENT_SAMPLE_MAX_AGE_S:.2f} с. Дождись свежего LIVE-образца и повтори привязку.",
+            )
+        if sample_speed is None or sample_speed <= 0.5:
+            return reject(
+                "СКОРОСТЬ СЛИШКОМ МАЛА ДЛЯ ПРИВЯЗКИ",
+                "НУЖНО НАБРАТЬ СКОРОСТЬ",
+                "Разгони корабль хотя бы выше 0,5 м/с и выровняй нос по направлению фактического дрейфа. При нулевой скорости направление определить нельзя.",
+            )
+
+        ok = self.estimator.align_to_ship(sample)
+        if not ok:
+            return reject(
+                "РАСЧЁТЧИК НЕ ПРИНЯЛ ОБРАЗЕЦ",
+                "ПРИВЯЗКА НЕ ВЫПОЛНЕНА",
+                "Расчётчик отклонил образец телеметрии. Существующий профиль калибровки не удалён.",
+            )
+
+        # Materialize the aligned vector immediately. Otherwise the toast could
+        # say SUCCESS while the main panel still renders the previous invalid vector.
+        try:
+            self.latest_vector = self.estimator.update(sample)
+        except Exception as exc:
+            self.estimator.reset()
+            return reject(
+                f"ОШИБКА РАСЧЁТА ПОСЛЕ ПРИВЯЗКИ: {type(exc).__name__}: {exc}",
+                "ПРИВЯЗКА НЕ ВЫПОЛНЕНА",
+                "Начальная ориентация не прошла проверку расчётчиком. Состояние оставлено неактивным; профиль калибровки сохранён.",
+            )
+
+        if not self.latest_vector.get("valid", False):
+            self.estimator.reset()
+            return reject(
+                "РАСЧЁТЧИК НЕ ВЕРНУЛ ДОПУСТИМЫЙ ВЕКТОР",
+                "ПРИВЯЗКА НЕ ВЫПОЛНЕНА",
+                "Полученный вектор не прошёл проверку. HUD не будет показывать ложное подтверждение.",
+            )
+
+        self.last_alignment_status = "SUCCESS"
+        self.last_alignment_time = now
+        self.last_alignment_sample_age = sample_age
+        self.last_alignment_speed = sample_speed
+        self.last_alignment_detail = "fresh sample accepted; initial vector materialized"
+        self._set_lifecycle(vector_state="ACTIVE", detail="manual F10 alignment accepted using fresh live sample")
+        self.status = "ВЕКТОР ВЫРОВНЕН ПО НОСУ • НАЧАЛЬНЫЙ ВЕКТОР РАССЧИТАН"
+        self.state_log.write(
+            "MANUAL_ALIGNMENT_SUCCESS", calibration_state=self.calibration_state,
+            vector_state=self.vector_state,
+            detail=(f"pid={source_pid}; worker_alive={worker_alive}; sample_age_s={sample_age:.4f}; "
+                    f"speed_mps={sample_speed:.4f}; rx={getattr(self.worker, 'sample_count', 0)}; "
+                    f"local_xyz=({self.latest_vector.get('sway')}, {self.latest_vector.get('heave')}, "
+                    f"{self.latest_vector.get('surge')})"),
+        )
+        self._show_toast(
+            "НАЧАЛЬНЫЙ ВЕКТОР РАССЧИТАН",
+            f"Привязка выполнена по свежему образцу: скорость {sample_speed:.1f} м/с. Теперь X/Y/Z будут изменяться при вращении и изменении дрейфа.",
+            self.ACCENT2,
+        )
         self._draw()
+        return True
 
     def _show_toast(self, title: str, message: str, color: str | None = None, duration_ms: int = 5500):
         """Show a non-modal, always-on-top confirmation without blocking telemetry capture."""
@@ -2077,6 +2265,11 @@ class FlightVectorHUD:
                     UI_DEBUG_FILE.write_text("\n".join([
                         f"ED Flight Vector HUD {APP_VERSION}",
                         f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                        f"App PID: {os.getpid()}",
+                        f"Alignment status: {self.last_alignment_status}",
+                        f"Alignment detail: {self.last_alignment_detail or 'none'}",
+                        f"Alignment sample age: {self.last_alignment_sample_age}",
+                        f"Alignment speed: {self.last_alignment_speed}",
                         f"UI ticks: {self.ui_tick_count}",
                         f"UI rate: {self.ui_hz:.2f} Hz",
                         f"UI last error: {self.ui_error or 'none'}",
@@ -2382,7 +2575,7 @@ class FlightVectorHUD:
         sample = self.latest_sample
         now = time.monotonic()
         sample_age = max(0.0, now - sample.timestamp) if sample is not None else None
-        live = sample is not None and sample_age is not None and sample_age <= 0.25
+        live = sample is not None and sample_age is not None and sample_age <= LIVE_SAMPLE_TIMEOUT_S
         source = getattr(self.worker, "source", None)
         pid = getattr(source, "pid", None) if source is not None else None
         worker_alive = self.worker.is_alive()
@@ -2395,26 +2588,39 @@ class FlightVectorHUD:
             connection_color = self.ACCENT
         elif sample is not None and sample_age is not None:
             connection_text = f"STALE {sample_age:.1f}s  •  RX {rx_count} Δ{self.worker.value_change_count}  •  WORKER {'OK' if worker_alive else 'STOPPED'}"
-            connection_color = self.WARN
+            connection_color = self.WARN if worker_alive else "#ff7777"
         elif not worker_alive:
             connection_text = f"WORKER STOPPED  •  RX {rx_count}"
             connection_color = "#ff7777"
         elif source is not None and getattr(source, "last_pid", None):
             connection_text = f"GAME FOUND  •  WAITING TELEMETRY  •  PID {source.last_pid}"
             connection_color = self.WARN
+        elif rx_count > 0:
+            # This combination cannot arise in a single healthy worker: the HUD
+            # has a cumulative RX count but no published sample. Surface it rather
+            # than falsely claiming that the game was never detected.
+            connection_text = f"RX DESYNC  •  {rx_count} SAMPLES  •  CHECK INSTANCE"
+            connection_color = "#ff7777"
         else:
             connection_text, connection_color = "WAITING FOR ELITE DANGEROUS", self.WARN
         c.create_oval(584, 7, 592, 15, fill=connection_color, outline="")
         self._draw_text(780, 11, connection_text[:48], connection_color, 7, "e", "bold")
 
         speed = sample.speed if sample is not None else None
-        vector_valid = bool(self.latest_vector.get("valid", False)) and not self.worker.calibration_active
+        vector_valid = (
+            bool(self.latest_vector.get("valid", False))
+            and not self.worker.calibration_active
+            and live
+            and worker_alive
+        )
         vector_speed = self.latest_vector.get("vector_speed") if vector_valid else None
         if self.worker.calibration_active:
             count, duration = self.worker.calibration_progress()
             vector_status = f"КАЛИБРОВКА {duration:.0f}с / {count} ИЗМЕРЕНИЙ"
         elif self.calibration_state != "SAVED":
-            vector_status = "ВХОДНЫЕ ДАННЫЕ LIVE  •  НУЖНА КАЛИБРОВКА ВЕКТОРА"
+            vector_status = "ВХОДНЫЕ ДАННЫЕ LIVE  •  НУЖНА КАЛИБРОВКА ВЕКТОРА" if live else "ОЖИДАНИЕ LIVE-ТЕЛЕМЕТРИИ ДЛЯ КАЛИБРОВКИ"
+        elif not live or not worker_alive:
+            vector_status = "ПРОФИЛЬ ЕСТЬ  •  НЕТ АКТУАЛЬНОЙ ТЕЛЕМЕТРИИ"
         elif not vector_valid:
             vector_status = "ПРОФИЛЬ ЕСТЬ  •  НАЖМИ CTRL+SHIFT+F10 ДЛЯ ПРИВЯЗКИ"
         else:
@@ -2519,7 +2725,8 @@ class FlightVectorHUD:
                  font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
         tk.Label(
             win,
-            text=("0.7.3: LIVE heartbeat показывает RX/UI и возраст последнего кадра; ошибки цикла не останавливают обновление. "
+            text=("0.7.4: F10 принимает только свежую LIVE-телеметрию, сразу проверяет X/Y/Z и не подтверждает привязку на устаревших данных. "
+                  "Защита единственного экземпляра предотвращает конфликт глобальных клавиш. "
                   "Центральный вектор и X/Y/Z — вычисленная скорость в м/с относительно корпуса. "
                   "INPUT G и ATTITUDE — исходные игровые данные для проверки входящего сигнала. "
                   "PITCH/ROLL/YAW показываются в RAW; выбранная трактовка углов влияет на расчёт и помечается отдельно."),
@@ -2694,9 +2901,54 @@ def main():
     if os.name != "nt" and not demo:
         print("ED Flight Vector HUD работает в Windows 10/11 x64. Для предпросмотра запустите: python ed_flightvector_hud.py --demo")
         return 2
-    app = FlightVectorHUD(demo=demo)
-    app.run()
-    return 0
+
+    mutex_keeper = None
+    if os.name == "nt":
+        # 0.7.3 and earlier did not use the mutex. Detect an already-running
+        # portable EXE by image name before allowing the new build to open.
+        if getattr(sys, "frozen", False):
+            try:
+                check = subprocess.run(
+                    ["tasklist.exe", "/FI", "IMAGENAME eq ED_FlightVector_HUD.exe", "/FO", "CSV", "/NH"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+                )
+                old_pids = find_other_hud_exe_processes(check.stdout, os.getpid())
+            except Exception:
+                old_pids = []
+            if old_pids:
+                ctypes.windll.user32.MessageBoxW(
+                    None,
+                    "Обнаружен уже работающий ED_FlightVector_HUD.exe (PID: "
+                    + ", ".join(str(pid) for pid in old_pids)
+                    + ").\n\nЗакрой старое окно HUD (Ctrl+Shift+F11) и запусти только новую версию.",
+                    APP_NAME, 0x30,
+                )
+                return 4
+        try:
+            acquired, mutex_keeper = acquire_single_instance_mutex()
+        except Exception as exc:
+            ctypes.windll.user32.MessageBoxW(
+                None, f"Не удалось проверить единственный экземпляр HUD:\n{exc}",
+                APP_NAME, 0x10,
+            )
+            return 3
+        if not acquired:
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                "ED Flight Vector HUD уже запущен.\n\n"
+                "Закрой прежнее окно HUD (Ctrl+Shift+F11) и запускай только один экземпляр.\n"
+                "Это предотвращает ситуацию, когда глобальная клавиша управляет одним окном, а на экране видно другое.",
+                APP_NAME, 0x30,
+            )
+            return 5
+
+    try:
+        app = FlightVectorHUD(demo=demo)
+        app.run()
+        return 0
+    finally:
+        release_single_instance_mutex(mutex_keeper)
 
 
 if __name__ == "__main__":
