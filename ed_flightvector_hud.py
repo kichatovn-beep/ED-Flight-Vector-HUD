@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.6-TASKBAR-INTEGRATION"
+APP_VERSION = "0.7.7-WINDOW-RENDER-FIX"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -127,18 +127,39 @@ def set_windows_app_user_model_id(shell32=None):
         return False
 
 
-def apply_windows_taskbar_style(hwnd, user32=None):
-    """Keep the HUD borderless while making it a normal taskbar application window.
+def normalize_window_opacity(value, default=0.94, minimum=0.70):
+    """Return a safe Tk/Win32 opacity value; reject corrupt/legacy near-zero values."""
+    try:
+        opacity = float(value)
+    except (TypeError, ValueError, OverflowError):
+        opacity = float(default)
+    if not math.isfinite(opacity):
+        opacity = float(default)
+    return max(float(minimum), min(1.0, opacity))
 
-    Tk's overrideredirect/tool-window combination removes an overlay from the
-    Windows taskbar. We instead keep the window manager enabled, strip only the
-    caption/frame buttons, and explicitly apply WS_EX_APPWINDOW.
+
+def _set_ctypes_signature(function, argtypes, restype):
+    """Set Win32 prototypes when given a real ctypes function; tolerate test doubles."""
+    try:
+        function.argtypes = argtypes
+        function.restype = restype
+    except (AttributeError, TypeError):
+        pass
+
+
+def apply_windows_taskbar_style(hwnd, user32=None, opacity=0.94, click_through=True):
+    """Apply a managed, borderless taskbar window with explicit layered opacity.
+
+    All Win32 signatures are declared (especially SetWindowPos, whose HWND was
+    previously passed through ctypes' default c_int conversion on 64-bit Windows).
+    Opacity is set explicitly with SetLayeredWindowAttributes rather than Tk's
+    platform-dependent wm -alpha path.
     `user32` is injectable for deterministic unit tests off Windows.
     """
     if user32 is None:
         if os.name != "nt":
             return False
-        user32 = ctypes.windll.user32
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
 
     GWL_STYLE = -16
     GWL_EXSTYLE = -20
@@ -147,9 +168,11 @@ def apply_windows_taskbar_style(hwnd, user32=None):
     WS_SYSMENU = 0x00080000
     WS_MINIMIZEBOX = 0x00020000
     WS_MAXIMIZEBOX = 0x00010000
+    WS_EX_TRANSPARENT = 0x00000020
     WS_EX_TOOLWINDOW = 0x00000080
     WS_EX_APPWINDOW = 0x00040000
     WS_EX_LAYERED = 0x00080000
+    LWA_ALPHA = 0x00000002
     SWP_NOSIZE = 0x0001
     SWP_NOMOVE = 0x0002
     SWP_NOZORDER = 0x0004
@@ -159,13 +182,21 @@ def apply_windows_taskbar_style(hwnd, user32=None):
     try:
         get_long = user32.GetWindowLongPtrW
         set_long = user32.SetWindowLongPtrW
-        try:
-            get_long.restype = ctypes.c_ssize_t
-            get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            set_long.restype = ctypes.c_ssize_t
-            set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
-        except (AttributeError, TypeError):
-            pass
+        set_pos = user32.SetWindowPos
+        set_layered = user32.SetLayeredWindowAttributes
+        _set_ctypes_signature(get_long, [ctypes.c_void_p, ctypes.c_int], ctypes.c_ssize_t)
+        _set_ctypes_signature(set_long, [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t], ctypes.c_ssize_t)
+        _set_ctypes_signature(
+            set_pos,
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+             ctypes.c_int, ctypes.c_int, ctypes.c_uint],
+            ctypes.c_int,
+        )
+        _set_ctypes_signature(
+            set_layered,
+            [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_ubyte, ctypes.c_uint],
+            ctypes.c_int,
+        )
 
         style = int(get_long(hwnd, GWL_STYLE))
         style &= ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
@@ -174,12 +205,26 @@ def apply_windows_taskbar_style(hwnd, user32=None):
         ex_style = int(get_long(hwnd, GWL_EXSTYLE))
         ex_style &= ~WS_EX_TOOLWINDOW
         ex_style |= WS_EX_APPWINDOW | WS_EX_LAYERED
+        if click_through:
+            ex_style |= WS_EX_TRANSPARENT
+        else:
+            ex_style &= ~WS_EX_TRANSPARENT
         set_long(hwnd, GWL_EXSTYLE, ex_style)
 
-        user32.SetWindowPos(
+        # Correctly typed HWND prevents 64-bit handle truncation. FRAMECHANGED
+        # forces Windows to apply removal of the caption/non-client frame now.
+        pos_ok = set_pos(
             hwnd, None, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
+        if not pos_ok:
+            raise OSError(ctypes.get_last_error() if os.name == "nt" else 0,
+                          "SetWindowPos failed while refreshing HUD window styles")
+
+        alpha_byte = int(round(normalize_window_opacity(opacity) * 255))
+        if not set_layered(hwnd, 0, alpha_byte, LWA_ALPHA):
+            raise OSError(ctypes.get_last_error() if os.name == "nt" else 0,
+                          "SetLayeredWindowAttributes failed while setting HUD opacity")
         return True
     except Exception:
         return False
@@ -1636,6 +1681,9 @@ class FlightVectorHUD:
     def __init__(self, demo=False):
         self.settings = DEFAULT_SETTINGS.copy()
         self.settings.update(load_json(SETTINGS_FILE, {}))
+        # Keep a corrupted/legacy near-zero opacity from making the entire HUD
+        # look like a blank white window. The configured value is window opacity.
+        self.settings["alpha"] = normalize_window_opacity(self.settings.get("alpha", DEFAULT_SETTINGS["alpha"]))
         # Legacy 0.7.1 saved a degree flag without a verified unit choice.
         # Default those settings to radians, but preserve an explicit 0.7.2 choice.
         self.settings["rotation_unit"] = rotation_unit_from_settings(self.settings)
@@ -1713,18 +1761,13 @@ class FlightVectorHUD:
                 self.root.iconbitmap(default=str(TASKBAR_ICON_FILE))
         except tk.TclError:
             pass
-        if os.name == "nt":
+        self.taskbar_style_applied = False
+        self.window_style_error = ""
+        if os.name != "nt":
             try:
-                self.root.update_idletasks()
-                self.taskbar_style_applied = apply_windows_taskbar_style(self.root.winfo_id())
-            except Exception:
-                self.taskbar_style_applied = False
-        else:
-            self.taskbar_style_applied = False
-        try:
-            self.root.attributes("-alpha", float(self.settings["alpha"]))
-        except tk.TclError:
-            pass
+                self.root.attributes("-alpha", self.settings["alpha"])
+            except tk.TclError:
+                pass
 
         self.canvas = tk.Canvas(self.root, width=800, height=310, bg=self.BG,
                                 highlightthickness=0, bd=0)
@@ -1764,7 +1807,22 @@ class FlightVectorHUD:
         self.last_alignment_speed = None
         self.last_alignment_detail = ""
         self._build_bindings()
+        if os.name == "nt":
+            try:
+                # Realize the canvas before applying layered/taskbar window styles.
+                self.root.update_idletasks()
+                self.taskbar_style_applied = apply_windows_taskbar_style(
+                    self.root.winfo_id(), opacity=self.settings["alpha"],
+                    click_through=self.click_through,
+                )
+                if not self.taskbar_style_applied:
+                    self.window_style_error = "Win32 taskbar/layered style setup failed"
+            except Exception as exc:
+                self.taskbar_style_applied = False
+                self.window_style_error = f"{type(exc).__name__}: {exc}"
         self.worker.start()
+        # Paint immediately once the object is fully initialized, then keep 30 Hz.
+        self._draw()
         self.root.after(30, self._poll_queue)
         self.root.after(80, self._draw)
         self.root.after(250, self._apply_click_through)
@@ -1833,30 +1891,15 @@ class FlightVectorHUD:
         if os.name != "nt":
             return
         try:
-            hwnd = self.root.winfo_id()
-            GWL_EXSTYLE = -20
-            WS_EX_TRANSPARENT = 0x00000020
-            WS_EX_LAYERED = 0x00080000
-            WS_EX_TOOLWINDOW = 0x00000080
-            WS_EX_APPWINDOW = 0x00040000
-            user32 = ctypes.windll.user32
-            get_long = user32.GetWindowLongPtrW
-            set_long = user32.SetWindowLongPtrW
-            get_long.restype = ctypes.c_ssize_t
-            get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            set_long.restype = ctypes.c_ssize_t
-            set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
-            ex = get_long(hwnd, GWL_EXSTYLE)
-            # Never set WS_EX_TOOLWINDOW here: it hides the HUD from the taskbar.
-            ex &= ~WS_EX_TOOLWINDOW
-            ex |= WS_EX_LAYERED | WS_EX_APPWINDOW
-            if self.click_through:
-                ex |= WS_EX_TRANSPARENT
-            else:
-                ex &= ~WS_EX_TRANSPARENT
-            set_long(hwnd, GWL_EXSTYLE, ex)
-        except Exception:
-            pass
+            self.taskbar_style_applied = apply_windows_taskbar_style(
+                self.root.winfo_id(), opacity=self.settings["alpha"],
+                click_through=self.click_through,
+            )
+            if not self.taskbar_style_applied:
+                self.window_style_error = "Win32 taskbar/layered style refresh failed"
+        except Exception as exc:
+            self.taskbar_style_applied = False
+            self.window_style_error = f"{type(exc).__name__}: {exc}"
 
     def toggle_click_through(self):
         if self.settings_window is not None:
@@ -2359,6 +2402,9 @@ class FlightVectorHUD:
                         f"UI ticks: {self.ui_tick_count}",
                         f"UI rate: {self.ui_hz:.2f} Hz",
                         f"UI last error: {self.ui_error or 'none'}",
+                        f"Taskbar style applied: {self.taskbar_style_applied}",
+                        f"Window style error: {self.window_style_error or 'none'}",
+                        f"Window opacity: {self.settings.get('alpha', DEFAULT_SETTINGS['alpha'])}",
                         f"Worker alive: {self.worker.is_alive()}",
                         f"Worker samples: {self.worker.sample_count}",
                         f"Worker loops: {self.worker.iteration_count}",
@@ -2906,7 +2952,7 @@ class FlightVectorHUD:
                      highlightthickness=0, activebackground=self.ACCENT,
                      length=480).pack(fill="x")
 
-        add_slider("Прозрачность окна", alpha_var, 0.55, 1.0, 0.01)
+        add_slider("Непрозрачность окна (выше = чётче)", alpha_var, 0.70, 1.0, 0.01)
 
         def import_xml():
             path = filedialog.askopenfilename(parent=win, title="Выберите XML с offsets",
@@ -2945,10 +2991,14 @@ class FlightVectorHUD:
                 }
                 self._set_lifecycle(vector_state="NEEDS_ALIGNMENT" if self.estimator.calibrated else "BLOCKED_CALIBRATION",
                                     detail=f"rotation units changed to {selected_unit}; vector reset, calibration retained")
-            try:
-                self.root.attributes("-alpha", self.settings["alpha"])
-            except tk.TclError:
-                pass
+            self.settings["alpha"] = normalize_window_opacity(self.settings["alpha"])
+            if os.name == "nt":
+                self._apply_click_through()
+            else:
+                try:
+                    self.root.attributes("-alpha", self.settings["alpha"])
+                except tk.TclError:
+                    pass
             if not save_json(SETTINGS_FILE, self.settings):
                 messagebox.showerror("Ошибка сохранения", f"Не удалось сохранить настройки: {SETTINGS_FILE}", parent=win)
                 return

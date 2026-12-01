@@ -1,0 +1,27 @@
+ED Flight Vector HUD 0.7.7 — test report
+
+Automated unit tests: 40/40 PASS
+- Existing vector estimator, calibration, alignment freshness, worker recovery and ship profile tests
+- Existing single-instance mutex / PyInstaller one-file regression tests
+- Win32 taskbar style: WS_EX_APPWINDOW set, WS_EX_TOOLWINDOW removed
+- Caption/frame styles removed; SWP_FRAMECHANGED included in SetWindowPos flags
+- Layered opacity sent explicitly via SetLayeredWindowAttributes (0.94 -> alpha byte 240)
+- Click-through enable/disable behavior
+- Opacity guard prevents corrupt/legacy low values from making the window nearly invisible
+
+Python syntax compilation: PASS
+- ed_flightvector_hud.py
+- ship_state.py
+
+GUI smoke test under Linux Xvfb: PASS
+- Runtime: 3.22 s
+- Synthetic telemetry samples: 98
+- UI rate observed in Xvfb: 25.3 Hz
+- Vector estimator produced valid demo output
+- Worker stopped cleanly on close
+
+Important limitation:
+The Win32 tests use fake API objects. Xvfb is not Windows Explorer/DWM. This container
+cannot verify the actual Windows taskbar, layered composition, DWM frame handling,
+click-through over Elite Dangerous, or a compiled Windows EXE. The generated source
+package includes build_windows.bat and GitHub Actions for the Windows x64 build.

@@ -13,6 +13,7 @@ class FakeUser32:
         }
         self.set_calls = []
         self.pos_calls = []
+        self.alpha_calls = []
 
     def GetWindowLongPtrW(self, _hwnd, index):
         return self.styles[index]
@@ -25,6 +26,10 @@ class FakeUser32:
 
     def SetWindowPos(self, *args):
         self.pos_calls.append(args)
+        return 1
+
+    def SetLayeredWindowAttributes(self, hwnd, color_key, alpha, flags):
+        self.alpha_calls.append((hwnd, color_key, alpha, flags))
         return 1
 
 
@@ -42,6 +47,18 @@ class TaskbarStyleTests(unittest.TestCase):
         self.assertTrue(ex_style & 0x00000008)  # preserve WS_EX_TOPMOST
         self.assertTrue(ex_style & 0x00000020)  # preserve click-through
         self.assertEqual(len(api.pos_calls), 1)
+        self.assertEqual(api.pos_calls[0][-1] & 0x0020, 0x0020)  # SWP_FRAMECHANGED
+        self.assertEqual(api.alpha_calls, [(123, 0, 240, 0x00000002)])
+
+    def test_click_through_can_be_disabled(self):
+        api = FakeUser32()
+        self.assertTrue(module.apply_windows_taskbar_style(123, user32=api, click_through=False))
+        self.assertFalse(api.styles[-20] & 0x00000020)
+
+    def test_opacity_guard_prevents_invisible_window(self):
+        self.assertEqual(module.normalize_window_opacity(0.06), 0.70)
+        self.assertEqual(module.normalize_window_opacity(float("nan")), 0.94)
+        self.assertEqual(module.normalize_window_opacity(1.0), 1.0)
 
     def test_app_user_model_id_is_set(self):
         class FakeShell32:
