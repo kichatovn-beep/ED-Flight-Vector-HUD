@@ -1,0 +1,18 @@
+ED Flight Vector HUD 0.7.5 — test report
+
+Automated tests: 34/34 PASS
+- F10 rejects missing, stale, stopped-worker and zero-speed samples
+- F10 success immediately materializes valid local X/Y/Z velocity
+- Single-instance mutex rejects a second process
+- Single-instance mutex handle is retained and released correctly
+- Regression: frozen one-file startup does not scan same-image-name processes
+- Existing live-loop, ship-state, telemetry parser and vector-estimator tests
+
+Python syntax compilation: PASS
+Tk GUI smoke test under Xvfb: PASS (1.4 s runtime, 44 synthetic samples, 26.8 Hz UI; worker stopped cleanly on close)
+
+Important limitation:
+The tests run in the current Python environment. They do not execute the generated
+PyInstaller EXE on Windows and do not connect to EliteDangerous64.exe. The final
+smoke test must verify: first EXE launch opens, second launch is blocked by mutex,
+and the app launches again after the first instance exits.

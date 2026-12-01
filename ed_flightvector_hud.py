@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.4-ALIGNMENT-GUARD"
+APP_VERSION = "0.7.5-SINGLE-INSTANCE-FIX"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -95,24 +95,6 @@ def acquire_single_instance_mutex(kernel32=None, last_error_getter=None):
 
     # Keep both the DLL object and handle alive until the main loop exits.
     return True, (kernel32, handle)
-
-
-def find_other_hud_exe_processes(tasklist_output: str, current_pid: int) -> list[int]:
-    """Find older EXE instances that predate the named-mutex safeguard."""
-    found = []
-    try:
-        rows = csv.reader(io.StringIO(tasklist_output or ""))
-        for row in rows:
-            if len(row) < 2 or row[0].strip().strip('"').lower() != "ed_flightvector_hud.exe":
-                continue
-            pid_text = row[1].strip().replace(",", "")
-            if pid_text.isdigit():
-                pid = int(pid_text)
-                if pid > 0 and pid != int(current_pid) and pid not in found:
-                    found.append(pid)
-    except Exception:
-        pass
-    return found
 
 
 def release_single_instance_mutex(keeper):
@@ -2904,27 +2886,12 @@ def main():
 
     mutex_keeper = None
     if os.name == "nt":
-        # 0.7.3 and earlier did not use the mutex. Detect an already-running
-        # portable EXE by image name before allowing the new build to open.
-        if getattr(sys, "frozen", False):
-            try:
-                check = subprocess.run(
-                    ["tasklist.exe", "/FI", "IMAGENAME eq ED_FlightVector_HUD.exe", "/FO", "CSV", "/NH"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
-                )
-                old_pids = find_other_hud_exe_processes(check.stdout, os.getpid())
-            except Exception:
-                old_pids = []
-            if old_pids:
-                ctypes.windll.user32.MessageBoxW(
-                    None,
-                    "Обнаружен уже работающий ED_FlightVector_HUD.exe (PID: "
-                    + ", ".join(str(pid) for pid in old_pids)
-                    + ").\n\nЗакрой старое окно HUD (Ctrl+Shift+F11) и запусти только новую версию.",
-                    APP_NAME, 0x30,
-                )
-                return 4
+        # Use the named mutex as the only single-instance authority.
+        # Do NOT scan tasklist by EXE image name here: PyInstaller --onefile
+        # starts a bootloader parent and an extracted child with the same
+        # image name. A name-based scan mistakes that parent for another HUD
+        # and blocks the first launch. A named mutex is shared by real app
+        # instances and does not produce this self-detection false positive.
         try:
             acquired, mutex_keeper = acquire_single_instance_mutex()
         except Exception as exc:
@@ -2936,9 +2903,8 @@ def main():
         if not acquired:
             ctypes.windll.user32.MessageBoxW(
                 None,
-                "ED Flight Vector HUD уже запущен.\n\n"
-                "Закрой прежнее окно HUD (Ctrl+Shift+F11) и запускай только один экземпляр.\n"
-                "Это предотвращает ситуацию, когда глобальная клавиша управляет одним окном, а на экране видно другое.",
+                "ED Flight Vector HUD уже запущен в другом процессе.\n\n"
+                "Закрой прежнее окно HUD (Ctrl+Shift+F11) и запусти новую версию ещё раз.",
                 APP_NAME, 0x30,
             )
             return 5

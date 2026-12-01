@@ -146,13 +146,6 @@ class SingleInstanceTests(unittest.TestCase):
         module.release_single_instance_mutex(keeper)
         self.assertEqual(api.closed, [1234])
 
-    def test_old_exe_process_detection_ignores_current_pid(self):
-        output = (
-            '"ED_FlightVector_HUD.exe","1111","Console","1","12,000 K"\n'
-            '"ED_FlightVector_HUD.exe","2222","Console","1","12,100 K"\n'
-            '"notepad.exe","3333","Console","1","20,000 K"'
-        )
-        self.assertEqual(module.find_other_hud_exe_processes(output, 2222), [1111])
 
 
 if __name__ == "__main__":
