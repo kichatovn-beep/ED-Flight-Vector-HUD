@@ -1,4 +1,4 @@
 ED Flight Vector HUD
-Version: 0.7.2-LIVE-TELEMETRY-MONITOR
+Version: 0.7.3-LIVE-LOOP-WATCHDOG
 Package: source + tests + Windows build workflow
 Windows EXE is produced by GitHub Actions; no prebuilt EXE is included.

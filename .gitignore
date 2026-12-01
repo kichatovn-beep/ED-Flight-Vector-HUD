@@ -15,3 +15,7 @@ release/
 *.zip
 .DS_Store
 Thumbs.db
+
+ui_loop_debug.txt
+
+ui_loop_debug.txt

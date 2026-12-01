@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.2-LIVE-TELEMETRY-MONITOR"
+APP_VERSION = "0.7.3-LIVE-LOOP-WATCHDOG"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -48,6 +48,7 @@ USER_DATA_DIR = LOCAL_DATA_ROOT / "ED Flight Vector HUD"
 LOG_DIR = USER_DATA_DIR / "Logs"
 STATE_LOG_FILE = LOG_DIR / "state_transitions.jsonl"
 DEBUG_FILE = APP_DIR / "telemetry_debug.txt"
+UI_DEBUG_FILE = APP_DIR / "ui_loop_debug.txt"
 
 def write_debug_report(lines: list[str]):
     """Overwrite a compact diagnostic report beside the EXE; never write to the game."""
@@ -1157,6 +1158,17 @@ class TelemetryWorker(threading.Thread):
         self._calibration_active = False
         self._calibration_samples = []
         self._calibration_limit = 5000
+        # Live-loop diagnostics: these counters are surfaced in the HUD itself.
+        self.sample_count = 0
+        self.iteration_count = 0
+        self.last_sample_time = None
+        self.last_read_duration = 0.0
+        self.last_worker_error = ""
+        self.last_source_init_attempt = 0.0
+        self.last_value_snapshot = None
+        self.value_change_count = 0
+        self.channel_change_counts = {name: 0 for name in ("speed", "sway", "heave", "surge", "pitch", "roll", "yaw")}
+        self.last_changed_channels = []
 
     @property
     def calibration_active(self):
@@ -1199,6 +1211,21 @@ class TelemetryWorker(threading.Thread):
                     coverage[names[axis_index][0 if value > 0 else 1]] += dt
         return coverage
 
+    def _record_sample_metrics(self, sample):
+        """Count actual value changes separately from successful polling iterations."""
+        names = ("speed", "sway", "heave", "surge", "pitch", "roll", "yaw")
+        current = {name: float(getattr(sample, name)) for name in names}
+        changed = []
+        previous = self.last_value_snapshot
+        if previous is not None:
+            for name in names:
+                if abs(current[name] - previous[name]) > 1e-5:
+                    self.channel_change_counts[name] += 1
+                    self.value_change_count += 1
+                    changed.append(name.upper())
+        self.last_changed_channels = changed
+        self.last_value_snapshot = current
+
     def _capture_calibration_sample(self, sample):
         with self._calibration_lock:
             if self._calibration_active and len(self._calibration_samples) < self._calibration_limit:
@@ -1218,9 +1245,9 @@ class TelemetryWorker(threading.Thread):
             self.source.set_offsets(offsets)
 
     def stop(self):
+        # The worker owns the memory handle. Closing it from the GUI thread while
+        # ReadProcessMemory is running can interrupt the next sample; close in finally.
         self.stop_event.set()
-        if self.source:
-            self.source.close()
 
     def _put_latest(self, item):
         try:
@@ -1244,85 +1271,150 @@ class TelemetryWorker(threading.Thread):
                     logger.event("APP_START", detail=f"{APP_NAME} {APP_VERSION}")
                 except Exception as exc:
                     self.log_path = f"Не удалось создать CSV: {exc}"
-            if not self.demo and os.name == "nt":
-                try:
-                    self.source = WindowsMemorySource(self.offsets)
-                except Exception as exc:
-                    self.error_text = str(exc)
+                    self.last_worker_error = f"CSV logger: {type(exc).__name__}: {exc}"
+
             while not self.stop_event.is_set():
                 tick = time.monotonic()
-                if not self.demo and tick - self.last_state_poll >= 1.0:
-                    try:
-                        self.ship_state = self.state_reader.read()
-                    except Exception:
-                        pass
-                    self.last_state_poll = tick
-                if self.demo:
-                    t = tick - started
-                    sample = TelemetrySample(
-                        speed=285.0,
-                        sway=0.18 * math.sin(t * 0.55),
-                        heave=0.07 * math.sin(t * 0.9),
-                        surge=0.13 * math.cos(t * 0.42),
-                        pitch=math.radians(4.0 * math.sin(t * 0.18)),
-                        roll=math.radians(8.0 * math.sin(t * 0.22)),
-                        yaw=math.radians((t * 7.0) % 360.0),
-                        timestamp=tick,
-                        source="DEMO",
-                    )
-                    self._put_latest((sample, "ДЕМО • пример движения"))
-                elif self.source:
-                    try:
-                        sample = self.source.read_sample()
-                        if sample:
-                            self._capture_calibration_sample(sample)
-                            has_motion_data = any(abs(v) > 0.001 for v in
-                                                  (sample.speed, sample.sway, sample.heave, sample.surge))
-                            if has_motion_data:
-                                self.zero_since = None
-                                self.error_text = f"LIVE • {APP_VERSION}"
-                            else:
-                                if self.zero_since is None:
-                                    self.zero_since = tick
-                                self.error_text = f"LIVE • RAW ZERO" if tick - self.zero_since >= 2.0 else "LIVE • reading"
+                self.iteration_count += 1
+                try:
+                    # Retry source construction if an initial Windows API setup failed.
+                    if not self.demo and os.name == "nt" and self.source is None:
+                        if tick - self.last_source_init_attempt >= 1.0:
+                            self.last_source_init_attempt = tick
                             try:
-                                if logger:
-                                    self._log_status_change(logger, f"LIVE • PID {self.source.pid}", self.source.pid)
-                                    logger.sample(sample, self.source.pid, self.ship_state)
-                            except Exception as log_exc:
-                                self.log_path = f"Ошибка записи CSV: {log_exc}"
-                            self._put_latest((sample, self.error_text))
-                        else:
-                            self.error_text = self.source.connection_status
+                                self.source = WindowsMemorySource(self.offsets)
+                                self.last_worker_error = ""
+                            except Exception as exc:
+                                self.error_text = f"SOURCE INIT ERROR • {exc}"
+                                self.last_worker_error = f"{type(exc).__name__}: {exc}"
+
+                    if not self.demo and tick - self.last_state_poll >= 1.0:
+                        try:
+                            self.ship_state = self.state_reader.read()
+                        except Exception as exc:
+                            # Ship metadata must never stop memory telemetry polling.
+                            self.last_worker_error = f"SHIP STATE • {type(exc).__name__}: {exc}"
+                        self.last_state_poll = tick
+
+                    if self.demo:
+                        t = tick - started
+                        sample = TelemetrySample(
+                            speed=285.0 + 24.0 * math.sin(t * 0.31),
+                            sway=0.18 * math.sin(t * 0.55),
+                            heave=0.07 * math.sin(t * 0.9),
+                            surge=0.13 * math.cos(t * 0.42),
+                            pitch=math.radians(4.0 * math.sin(t * 0.18)),
+                            roll=math.radians(8.0 * math.sin(t * 0.22)),
+                            yaw=math.radians((t * 7.0) % 360.0),
+                            timestamp=tick,
+                            source="DEMO",
+                        )
+                        self.sample_count += 1
+                        self.last_sample_time = sample.timestamp
+                        self._record_sample_metrics(sample)
+                        self.last_worker_error = ""
+                        self._put_latest((sample, "ДЕМО • пример движения"))
+                    elif self.source:
+                        read_started = time.monotonic()
+                        try:
+                            sample = self.source.read_sample()
+                            self.last_read_duration = time.monotonic() - read_started
+                            if sample:
+                                self.sample_count += 1
+                                self.last_sample_time = sample.timestamp
+                                self._record_sample_metrics(sample)
+                                self.last_worker_error = ""
+                                self._capture_calibration_sample(sample)
+                                has_motion_data = any(abs(v) > 0.001 for v in
+                                                      (sample.speed, sample.sway, sample.heave, sample.surge))
+                                if has_motion_data:
+                                    self.zero_since = None
+                                    self.error_text = f"LIVE • {APP_VERSION}"
+                                else:
+                                    if self.zero_since is None:
+                                        self.zero_since = tick
+                                    self.error_text = f"LIVE • RAW ZERO" if tick - self.zero_since >= 2.0 else "LIVE • reading"
+                                try:
+                                    if logger:
+                                        self._log_status_change(logger, f"LIVE • PID {self.source.pid}", self.source.pid)
+                                        logger.sample(sample, self.source.pid, self.ship_state)
+                                except Exception as log_exc:
+                                    self.log_path = f"Ошибка записи CSV: {log_exc}"
+                                self._put_latest((sample, self.error_text))
+                            else:
+                                self.error_text = self.source.connection_status
+                                self._log_status_change(logger, self.error_text, self.source.last_pid or "")
+                                self._put_latest((None, self.error_text))
+                        except Exception as exc:
+                            self.last_read_duration = time.monotonic() - read_started
+                            self.error_text = f"READ ERR • {type(exc).__name__}: {exc}"
+                            self.last_worker_error = self.error_text
                             self._log_status_change(logger, self.error_text, self.source.last_pid or "")
                             self._put_latest((None, self.error_text))
-                    except Exception as exc:
-                        self.error_text = f"READ ERR • {exc}"
-                        self._log_status_change(logger, self.error_text, self.source.last_pid or "")
-                        self._put_latest((None, self.error_text))
-                    if tick - self.last_debug_write >= 1.0:
-                        debug_lines = self.source.diagnostics()
-                        debug_lines.extend(format_ship_context_debug(self.ship_state))
-                        debug_lines.append(f"Continuous CSV log: {self.log_path or 'not available'}")
-                        write_debug_report(debug_lines)
-                        self.last_debug_write = tick
-                else:
+
+                        if tick - self.last_debug_write >= 1.0:
+                            debug_lines = self.source.diagnostics()
+                            debug_lines.extend(format_ship_context_debug(self.ship_state))
+                            debug_lines.extend([
+                                f"Worker samples: {self.sample_count}",
+                                f"Worker loops: {self.iteration_count}",
+                                f"Changed values total: {self.value_change_count}",
+                                f"Changed values by channel: {json.dumps(self.channel_change_counts, ensure_ascii=False)}",
+                                f"Last changed channels: {self.last_changed_channels}",
+                                f"Last read duration: {self.last_read_duration:.6f}s",
+                                f"Last sample age: {max(0.0, time.monotonic() - self.last_sample_time):.3f}s" if self.last_sample_time else "Last sample age: none",
+                                f"Worker error: {self.last_worker_error or 'none'}",
+                                f"Worker alive: {self.is_alive()}",
+                            ])
+                            debug_lines.append(f"Continuous CSV log: {self.log_path or 'not available'}")
+                            write_debug_report(debug_lines)
+                            self.last_debug_write = tick
+                    else:
+                        message = self.error_text if os.name == "nt" else "LIVE TELEMETRY ONLY AVAILABLE ON WINDOWS"
+                        self._put_latest((None, message))
+
+                except Exception as exc:
+                    # A single unexpected exception must not kill the polling thread.
+                    self.last_worker_error = f"WORKER LOOP • {type(exc).__name__}: {exc}"
+                    self.error_text = f"WORKER ERROR • {type(exc).__name__}"
                     self._put_latest((None, self.error_text))
-                if not self.demo and self.source is None and tick - self.last_debug_write >= 1.0:
-                    write_debug_report([
-                        f"ED Flight Vector HUD {APP_VERSION}",
-                        f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-                        f"Status: {self.error_text}",
-                        f"Continuous CSV log: {self.log_path or 'not available'}",
-                        "Memory source could not be initialized; see status above.",
-                    ])
-                    self.last_debug_write = tick
+                    try:
+                        write_debug_report([
+                            f"ED Flight Vector HUD {APP_VERSION}",
+                            f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                            f"Worker samples: {self.sample_count}",
+                            f"Worker loops: {self.iteration_count}",
+                            f"Worker error: {self.last_worker_error}",
+                            f"Worker alive: {self.is_alive()}",
+                        ])
+                    except Exception:
+                        pass
+
                 elapsed = time.monotonic() - tick
                 self.stop_event.wait(max(0.002, (1.0 / self.poll_hz) - elapsed))
+        except Exception as exc:
+            # Keep an explicit terminal error instead of silently appearing frozen.
+            self.last_worker_error = f"WORKER FATAL • {type(exc).__name__}: {exc}"
+            self.error_text = "WORKER STOPPED"
+            try:
+                write_debug_report([
+                    f"ED Flight Vector HUD {APP_VERSION}",
+                    f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                    f"Worker samples: {self.sample_count}",
+                    f"Worker loops: {self.iteration_count}",
+                    f"Worker fatal error: {self.last_worker_error}",
+                ])
+            except Exception:
+                pass
         finally:
+            if self.source:
+                try:
+                    self.source.close()
+                except Exception:
+                    pass
             if logger:
                 try:
-                    logger.event("APP_STOP", detail="HUD closed")
+                    logger.event("APP_STOP", detail=f"HUD worker stopped; samples={self.sample_count}; error={self.last_worker_error or 'none'}")
                     logger.close()
                 except Exception:
                     pass
@@ -1506,6 +1598,12 @@ class FlightVectorHUD:
         self._hotkey_stop = threading.Event()
         self._closed = False
         self.calibration_context = None
+        self.ui_tick_count = 0
+        self.ui_last_tick = None
+        self.ui_hz = 0.0
+        self.ui_error = ""
+        self.ui_last_error_time = 0.0
+        self.last_ui_debug_write = 0.0
         self._build_bindings()
         self.worker.start()
         self.root.after(30, self._poll_queue)
@@ -1908,42 +2006,119 @@ class FlightVectorHUD:
             self.open_settings()
 
     def _poll_queue(self):
+        """Consume telemetry and always reschedule the UI heartbeat, even on errors."""
         if self._closed:
             return
+        tick = time.monotonic()
         try:
+            self.ui_tick_count += 1
+            if self.ui_last_tick is not None:
+                dt = tick - self.ui_last_tick
+                if dt > 0:
+                    instant_hz = 1.0 / dt
+                    self.ui_hz = instant_hz if self.ui_hz <= 0 else (0.75 * self.ui_hz + 0.25 * instant_hz)
+            self.ui_last_tick = tick
+
             while True:
-                sample, status = self.worker.queue.get_nowait()
+                try:
+                    sample, status = self.worker.queue.get_nowait()
+                except queue.Empty:
+                    break
                 self.status = status
                 if sample is not None:
+                    # Always publish raw inputs first. A vector-estimator exception
+                    # must not prevent the live telemetry fields from refreshing.
                     self.latest_sample = sample
-                    if self.demo and self.estimator.calibrated and self.estimator.v_world is None:
-                        self.estimator.align_to_ship(sample)
-                    self.latest_vector = self.estimator.update(sample)
-                    if not self.estimator.calibrated:
-                        missing_state = "INVALID" if self.calibration_state == "INVALID" else "MISSING"
-                        self._set_lifecycle(calibration_state=missing_state, vector_state="BLOCKED_CALIBRATION",
-                                            detail="live sample received without a valid calibration")
-                    elif self.latest_vector.get("valid", False):
-                        self._set_lifecycle(calibration_state="SAVED", vector_state="ACTIVE",
-                                            detail="estimator produced a valid local velocity vector")
-                    else:
-                        self._set_lifecycle(calibration_state="SAVED", vector_state="NEEDS_ALIGNMENT",
-                                            detail=str(self.latest_vector.get("state", "vector not initialized")))
+                    try:
+                        if self.demo and self.estimator.calibrated and self.estimator.v_world is None:
+                            self.estimator.align_to_ship(sample)
+                        self.latest_vector = self.estimator.update(sample)
+                        if not self.estimator.calibrated:
+                            missing_state = "INVALID" if self.calibration_state == "INVALID" else "MISSING"
+                            self._set_lifecycle(calibration_state=missing_state, vector_state="BLOCKED_CALIBRATION",
+                                                detail="live sample received without a valid calibration")
+                        elif self.latest_vector.get("valid", False):
+                            self._set_lifecycle(calibration_state="SAVED", vector_state="ACTIVE",
+                                                detail="estimator produced a valid local velocity vector")
+                        else:
+                            self._set_lifecycle(calibration_state="SAVED", vector_state="NEEDS_ALIGNMENT",
+                                                detail=str(self.latest_vector.get("state", "vector not initialized")))
+                    except Exception as exc:
+                        self.ui_error = f"VECTOR UPDATE • {type(exc).__name__}: {exc}"
+                        self.ui_last_error_time = tick
+                        self.latest_vector = {
+                            "speed": sample.speed, "vector_speed": None,
+                            "surge": 0.0, "sway": 0.0, "heave": 0.0,
+                            "valid": False, "confidence": 0.0, "drift_pct": 0.0,
+                            "state": "ОШИБКА РАСЧЁТА ВЕКТОРА",
+                        }
                 else:
-                    # Keep a saved calibration state while reporting telemetry availability separately.
-                    self.latest_sample = None
-                    self.latest_vector = {
-                        "speed": 0.0, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
-                        "valid": False, "confidence": 0.0, "drift_pct": 0.0,
-                        "state": status,
-                    }
-                    self._set_lifecycle(vector_state="WAITING_TELEMETRY", detail=status)
-        except queue.Empty:
-            pass
-        if self.worker.ship_state:
-            self._activate_profile_for_ship(self.worker.ship_state)
-        self._draw()
-        self.root.after(30, self._poll_queue)
+                    # Keep last raw sample on temporary read failures so the user can
+                    # inspect its values; the age/STALE badge will show it is not live.
+                    self.status = status
+
+            if self.worker.ship_state:
+                try:
+                    self._activate_profile_for_ship(self.worker.ship_state)
+                except Exception as exc:
+                    self.ui_error = f"SHIP PROFILE • {type(exc).__name__}: {exc}"
+                    self.ui_last_error_time = tick
+
+            try:
+                self._draw()
+            except Exception as exc:
+                self.ui_error = f"UI DRAW • {type(exc).__name__}: {exc}"
+                self.ui_last_error_time = tick
+
+            if tick - self.last_ui_debug_write >= 1.0:
+                sample = self.latest_sample
+                age = max(0.0, tick - sample.timestamp) if sample is not None else None
+                try:
+                    UI_DEBUG_FILE.write_text("\n".join([
+                        f"ED Flight Vector HUD {APP_VERSION}",
+                        f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                        f"UI ticks: {self.ui_tick_count}",
+                        f"UI rate: {self.ui_hz:.2f} Hz",
+                        f"UI last error: {self.ui_error or 'none'}",
+                        f"Worker alive: {self.worker.is_alive()}",
+                        f"Worker samples: {self.worker.sample_count}",
+                        f"Worker loops: {self.worker.iteration_count}",
+                        f"Worker changed values: {self.worker.value_change_count}",
+                        f"Changed channels: {json.dumps(self.worker.channel_change_counts, ensure_ascii=False)}",
+                        f"Last sample age: {age:.3f}s" if age is not None else "Last sample age: none",
+                        f"Worker error: {self.worker.last_worker_error or 'none'}",
+                        f"Connection: {self.status}",
+                    ]) + "\n", encoding="utf-8")
+                except Exception:
+                    pass
+                self.last_ui_debug_write = tick
+        except Exception as exc:
+            self.ui_error = f"UI POLL • {type(exc).__name__}: {exc}"
+            self.ui_last_error_time = tick
+            try:
+                write_debug_report([
+                    f"ED Flight Vector HUD {APP_VERSION}",
+                    f"UI error: {self.ui_error}",
+                    f"UI ticks: {self.ui_tick_count}",
+                    f"UI rate: {self.ui_hz:.2f} Hz",
+                    f"Worker samples: {self.worker.sample_count}",
+                    f"Worker loops: {self.worker.iteration_count}",
+                    f"Worker error: {self.worker.last_worker_error or 'none'}",
+                ])
+            except Exception:
+                pass
+        finally:
+            # This is deliberately in finally. One bad frame can never permanently
+            # stop future UI updates while leaving the last rendered frame on screen.
+            if not self._closed:
+                try:
+                    # Target 30 Hz wall-clock cadence. Rendering time is included,
+                    # rather than adding a full 30 ms sleep after every drawn frame.
+                    elapsed = time.monotonic() - tick
+                    delay_ms = max(1, int(round((1.0 / 30.0 - elapsed) * 1000.0)))
+                    self.root.after(delay_ms, self._poll_queue)
+                except tk.TclError:
+                    pass
 
     def _draw_text(self, x, y, text, fill=None, size=10, anchor="center", weight="normal"):
         self.canvas.create_text(x, y, text=text, fill=fill or self.TEXT,
@@ -2201,7 +2376,7 @@ class FlightVectorHUD:
         c.create_rectangle(0, 0, 800, 310, fill=self.BG, outline=self.PANEL_EDGE, width=1)
         c.create_rectangle(0, 0, 800, 36, fill="#0b1a2a", outline="")
         mode_tag = "  •  DEMO" if self.demo else ""
-        self._draw_text(12, 11, f"ED / FLIGHT VECTOR  •  0.7.2{mode_tag}", self.TEXT, 9, "w", "bold")
+        self._draw_text(12, 11, f"ED / FLIGHT VECTOR  •  {APP_VERSION}{mode_tag}", self.TEXT, 9, "w", "bold")
         self._draw_text(12, 26, "LIVE TELEMETRY  •  BODY-FRAME VELOCITY  •  RAW INPUTS", self.MUTED, 6, "w")
 
         sample = self.latest_sample
@@ -2210,11 +2385,20 @@ class FlightVectorHUD:
         live = sample is not None and sample_age is not None and sample_age <= 0.25
         source = getattr(self.worker, "source", None)
         pid = getattr(source, "pid", None) if source is not None else None
+        worker_alive = self.worker.is_alive()
+        rx_count = getattr(self.worker, "sample_count", 0)
         if self.demo:
-            connection_text, connection_color = "DEMO TELEMETRY", self.ACCENT2
-        elif live:
-            connection_text = f"LIVE  •  ELITE DANGEROUS  •  PID {pid or '—'}  •  {sample_age * 1000:.0f} ms"
+            connection_text = f"DEMO  •  RX {rx_count}  Δ{self.worker.value_change_count}  •  UI {self.ui_hz:.0f}Hz"
+            connection_color = self.ACCENT2
+        elif live and worker_alive:
+            connection_text = f"LIVE PID {pid or '—'}  RX {rx_count}  Δ{self.worker.value_change_count}  UI {self.ui_hz:.0f}Hz"
             connection_color = self.ACCENT
+        elif sample is not None and sample_age is not None:
+            connection_text = f"STALE {sample_age:.1f}s  •  RX {rx_count} Δ{self.worker.value_change_count}  •  WORKER {'OK' if worker_alive else 'STOPPED'}"
+            connection_color = self.WARN
+        elif not worker_alive:
+            connection_text = f"WORKER STOPPED  •  RX {rx_count}"
+            connection_color = "#ff7777"
         elif source is not None and getattr(source, "last_pid", None):
             connection_text = f"GAME FOUND  •  WAITING TELEMETRY  •  PID {source.last_pid}"
             connection_color = self.WARN
@@ -2247,9 +2431,12 @@ class FlightVectorHUD:
         self._draw_ship_panel(510, body_y, 280, body_h, self.ship_context)
 
         c.create_rectangle(10, 300, 790, 307, fill="#0b1a2a", outline=self.PANEL_EDGE, width=1)
-        self._draw_text(16, 304,
-                        "Ctrl+Shift+F7 SETTINGS   •   F8 SHOW/HIDE   •   F9 CLICK-THROUGH   •   F10 ALIGN   •   F11 EXIT   •   F12 CAL",
-                        self.MUTED, 5, "w")
+        footer_diag = f"RX {rx_count}  •  Δ {self.worker.value_change_count}  •  UI {self.ui_hz:.0f} Hz  •  LOOP {'OK' if worker_alive else 'STOP'}"
+        if self.ui_error and time.monotonic() - self.ui_last_error_time < 8.0:
+            footer_diag += f"  •  {self.ui_error[:70]}"
+        elif self.worker.last_worker_error:
+            footer_diag += f"  •  {self.worker.last_worker_error[:70]}"
+        self._draw_text(16, 304, footer_diag, self.WARN if (self.ui_error or self.worker.last_worker_error or not worker_alive) else self.MUTED, 5, "w")
         mode = "CLICK-THROUGH ON" if self.click_through else "CLICK-THROUGH OFF"
         self._draw_text(784, 304, mode, self.ACCENT if self.click_through else self.WARN, 5, "e", "bold")
 
@@ -2332,7 +2519,7 @@ class FlightVectorHUD:
                  font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
         tk.Label(
             win,
-            text=("0.7.2: LIVE показывает состояние процесса и сырые каналы телеметрии независимо от калибровки. "
+            text=("0.7.3: LIVE heartbeat показывает RX/UI и возраст последнего кадра; ошибки цикла не останавливают обновление. "
                   "Центральный вектор и X/Y/Z — вычисленная скорость в м/с относительно корпуса. "
                   "INPUT G и ATTITUDE — исходные игровые данные для проверки входящего сигнала. "
                   "PITCH/ROLL/YAW показываются в RAW; выбранная трактовка углов влияет на расчёт и помечается отдельно."),

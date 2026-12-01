@@ -1,0 +1,20 @@
+ED Flight Vector HUD 0.7.3 — verification report
+
+Python syntax compile: PASS
+Automated unit tests: 26 / 26 PASS
+Tk GUI smoke test under Xvfb: PASS
+Fault-injection test: PASS
+
+Fault injection details:
+- Injected one transient RuntimeError into VectorEstimator.update on first telemetry callback.
+- GUI polling continued after the exception.
+- UI tick count: 20 -> 56
+- Worker RX sample count: 22 -> 59
+- Changed-value counter: 406
+- Demo speed: 289.9 -> 298.4 m/s
+- Observed UI cadence: 29.6 Hz in the virtual display run (30 Hz target).
+- Window UI error was captured as a visible diagnostic.
+
+Scope limitation:
+- The GUI smoke test used synthetic demo telemetry in a Linux virtual display.
+- A live Windows test against EliteDangerous64.exe has not been performed in this environment.
