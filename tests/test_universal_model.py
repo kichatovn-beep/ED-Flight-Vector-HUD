@@ -3,7 +3,6 @@ import unittest
 import json
 import tempfile
 from pathlib import Path
-from unittest import mock
 
 import ed_flightvector_hud as hud
 
@@ -195,21 +194,46 @@ class UniversalVectorModelTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), profile)
             self.assertFalse(path.with_name(path.name + ".tmp").exists())
 
-    def test_legacy_calibration_migrates_to_local_data_path(self):
+    def test_calibration_profiles_are_scoped_to_exact_ship_and_fit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = hud.ShipProfileManager(Path(temp_dir))
+            context = {
+                "profile_key": "FID123:26",
+                "mobility_fingerprint": "fit-hash-001",
+            }
+            loaded, source, error = manager.load(context)
+            self.assertIsNone(loaded)
+            self.assertEqual(Path(source), manager.path_for(context))
+            self.assertEqual(error, "")
+
+            profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
+            saved_path = manager.save(context, profile)
+            loaded, source, error = manager.load(context)
+            self.assertEqual(loaded["gains_mps2_per_raw"], profile["gains_mps2_per_raw"])
+            self.assertEqual(loaded["ship_profile"]["profile_key"], context["profile_key"])
+            self.assertEqual(Path(source), saved_path)
+            self.assertEqual(error, "")
+
+            other_ship = dict(context, profile_key="FID123:27")
+            loaded_other, source_other, error_other = manager.load(other_ship)
+            self.assertIsNone(loaded_other)
+            self.assertEqual(Path(source_other), manager.path_for(other_ship))
+            self.assertEqual(error_other, "")
+
+    def test_unscoped_calibration_file_is_ignored(self):
         profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            local_path = root / "local" / "calibration.json"
-            legacy_path = root / "app" / "calibration.json"
-            legacy_path.parent.mkdir(parents=True)
-            hud.save_json_atomic_verified(legacy_path, profile)
-            with mock.patch.object(hud, "CALIBRATION_FILE", local_path), \
-                 mock.patch.object(hud, "LEGACY_CALIBRATION_FILE", legacy_path):
-                loaded, source, error = hud.FlightVectorHUD._load_calibration_profile()
-            self.assertEqual(loaded, profile)
-            self.assertEqual(Path(source), local_path)
+            # Simulate an old global calibration beside the application. 0.7.1 must not read it.
+            (root / "calibration.json").write_text(json.dumps(profile), encoding="utf-8")
+            app = hud.FlightVectorHUD.__new__(hud.FlightVectorHUD)
+            app.demo = False
+            app.ship_context = {}
+            app.profile_manager = hud.ShipProfileManager(root / "user-data")
+            loaded, source, error = app._load_calibration_profile()
+            self.assertIsNone(loaded)
+            self.assertIsNone(source)
             self.assertEqual(error, "")
-            self.assertEqual(json.loads(local_path.read_text(encoding="utf-8")), profile)
 
     def test_lifecycle_state_log_records_transitions_as_jsonl(self):
         with tempfile.TemporaryDirectory() as temp_dir:
