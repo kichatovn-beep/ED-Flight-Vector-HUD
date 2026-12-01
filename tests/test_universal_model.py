@@ -81,6 +81,34 @@ class UniversalVectorModelTests(unittest.TestCase):
             for actual, expected in zip(restored, vector):
                 self.assertAlmostEqual(actual, expected, places=9)
 
+    def test_pointer_attitude_radians_are_converted_to_degrees_for_display(self):
+        sample = hud.TelemetrySample(0.0, 0, 0, 0, math.pi / 4, -math.pi / 6, math.pi / 2, 0.0)
+        pitch, roll, yaw = hud.attitude_degrees(sample, angles_degrees=False)
+        self.assertAlmostEqual(pitch, 45.0, places=6)
+        self.assertAlmostEqual(roll, -30.0, places=6)
+        self.assertAlmostEqual(yaw, 90.0, places=6)
+
+    def test_raw_attitude_readout_keeps_source_values_visible(self):
+        sample = hud.TelemetrySample(0.0, 0, 0, 0, -0.1742, -0.0549, 1.0019, 0.0)
+        readout = hud.attitude_readout(sample, angles_degrees=False)
+        self.assertIn("P -0.174", readout)
+        self.assertIn("R -0.055", readout)
+        self.assertIn("Y +1.002", readout)
+        self.assertIn("DEG*", readout)
+
+    def test_legacy_rotation_settings_default_to_radians_but_explicit_choice_is_kept(self):
+        self.assertEqual(hud.rotation_unit_from_settings({"angles_degrees": True}), "radians")
+        self.assertEqual(hud.rotation_unit_from_settings({"rotation_unit": "degrees"}), "degrees")
+        self.assertEqual(hud.rotation_unit_from_settings({"rotation_unit": "radians"}), "radians")
+
+    def test_radian_rotation_matrix_transforms_inertial_velocity(self):
+        vector = [0.0, 0.0, 100.0]
+        matrix = hud.rotation_matrix(math.pi / 2, 0.0, 0.0, degrees=False)
+        world = hud.mat_vec(matrix, vector)
+        local = hud.mat_vec(hud.mat_transpose(matrix), world)
+        self.assertAlmostEqual(local[2], 100.0, places=6)
+        self.assertAlmostEqual(local[0], 0.0, places=6)
+
     def test_calibration_recovers_four_independent_scales(self):
         samples = make_synthetic_calibration_run()
         profile, final_vector = hud.fit_universal_calibration(samples)
@@ -104,7 +132,7 @@ class UniversalVectorModelTests(unittest.TestCase):
         # while its local ship-axis projection moves from Surge to Sway.
         for index in range(1, 19):
             output = estimator.update(hud.TelemetrySample(
-                10.0, 0.0, 0.0, 0.0, 0.0, 0.0, index * 5.0, index * 0.05
+                10.0, 0.0, 0.0, 0.0, 0.0, 0.0, math.radians(index * 5.0), index * 0.05
             ))
         self.assertTrue(output["valid"])
         self.assertAlmostEqual(output["sway"], -10.0, delta=0.05)
@@ -156,7 +184,7 @@ class UniversalVectorModelTests(unittest.TestCase):
         estimator = hud.VectorEstimator(profile)
         first = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 0, 0.0)
         estimator.align_to_ship(first)
-        turned = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 180.0, 0.05)
+        turned = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, math.pi, 0.05)
         output = estimator.update(turned)
         self.assertTrue(output["valid"])
         self.assertAlmostEqual(output["surge"], -100.0, places=5)
@@ -167,7 +195,7 @@ class UniversalVectorModelTests(unittest.TestCase):
         estimator = hud.VectorEstimator(profile)
         first = hud.TelemetrySample(20.0, 0, 0, 0, 0, 0, 0, 0.0)
         self.assertTrue(estimator.set_calibration(profile, [0.0, 20.0, 0.0], first))
-        rolled = hud.TelemetrySample(20.0, 0, 0, 0, 0, 180.0, 0, 0.05)
+        rolled = hud.TelemetrySample(20.0, 0, 0, 0, 0, math.pi, 0, 0.05)
         output = estimator.update(rolled)
         self.assertTrue(output["valid"])
         self.assertAlmostEqual(output["heave"], -20.0, places=5)
@@ -234,6 +262,27 @@ class UniversalVectorModelTests(unittest.TestCase):
             self.assertIsNone(loaded)
             self.assertIsNone(source)
             self.assertEqual(error, "")
+
+    def test_csv_logger_records_sys_eng_and_wep_pips(self):
+        import csv
+        import os
+        from unittest.mock import patch
+
+        profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
+        sample = hud.TelemetrySample(22.4, 0.1, -0.2, 0.3, 0.0, 0.0, 0.0, 1.0)
+        state = {"sys_pips": 1.0, "eng_pips": 3.0, "wep_pips": 0.0}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.dict(os.environ, {"LOCALAPPDATA": temp_dir}):
+                logger = hud.TelemetryCsvLogger()
+                logger.sample(sample, 1234, state)
+                log_path = logger.path
+                logger.close()
+            with log_path.open(encoding="utf-8-sig", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(float(rows[0]["sys_pips"]), 1.0)
+            self.assertEqual(float(rows[0]["eng_pips"]), 3.0)
+            self.assertEqual(float(rows[0]["wep_pips"]), 0.0)
 
     def test_lifecycle_state_log_records_transitions_as_jsonl(self):
         with tempfile.TemporaryDirectory() as temp_dir:

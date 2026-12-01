@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.1-COMPACT-AXIS-VIEW"
+APP_VERSION = "0.7.2-LIVE-TELEMETRY-MONITOR"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -59,7 +59,9 @@ def write_debug_report(lines: list[str]):
 DEFAULT_SETTINGS = {
     "alpha": 0.94,
     "poll_hz": 30,
-    "angles_degrees": True,
+    # Default working interpretation is radians; UI also exposes a degrees option.
+    "angles_degrees": False,
+    "rotation_unit": "radians",
     "click_through": True,
 }
 
@@ -552,11 +554,12 @@ def mat_transpose(m):
     return [[m[j][i] for j in range(3)] for i in range(3)]
 
 
-def rotation_matrix(yaw: float, pitch: float, roll: float, degrees=True):
+def rotation_matrix(yaw: float, pitch: float, roll: float, degrees=False):
     """Body-to-world rotation for body axes X=right, Y=up, Z=forward.
 
     Euler convention: yaw about +Y, pitch about +X, roll about +Z.
-    Angle units are configurable; Elite motion-plugin metadata labels these degrees.
+    The source provides raw floats without a published unit annotation. The
+    current working default is radians; users can switch to degrees in Settings.
     """
     if degrees:
         yaw, pitch, roll = map(math.radians, (yaw, pitch, roll))
@@ -573,6 +576,28 @@ def _norm3(v):
     return math.sqrt(sum(x * x for x in v))
 
 
+def rotation_unit_from_settings(settings: dict) -> str:
+    """Keep an explicit 0.7.2 unit choice; legacy 0.7.1 defaults to radians."""
+    unit = settings.get("rotation_unit")
+    return unit if unit in ("radians", "degrees") else "radians"
+
+
+def attitude_degrees(sample: TelemetrySample, angles_degrees: bool = False) -> tuple[float, float, float]:
+    """Return Pitch/Roll/Yaw as degrees for display without changing stored raw values."""
+    values = (float(sample.pitch), float(sample.roll), float(sample.yaw))
+    return values if angles_degrees else tuple(math.degrees(value) for value in values)
+
+
+def attitude_readout(sample: TelemetrySample, angles_degrees: bool = False) -> str:
+    """Keep incoming P/R/Y visible and show a degree interpretation second."""
+    pitch, roll, yaw = map(float, (sample.pitch, sample.roll, sample.yaw))
+    if angles_degrees:
+        return f"ATT RAW°  P {pitch:+.1f}  R {roll:+.1f}  Y {yaw:+.1f}"
+    p_deg, r_deg, y_deg = attitude_degrees(sample, False)
+    return (f"ATT RAW  P {pitch:+.3f}  R {roll:+.3f}  Y {yaw:+.3f}"
+            f"  |  DEG* {p_deg:+.0f}/{r_deg:+.0f}/{y_deg:+.0f}")
+
+
 def _local_acceleration(sample: TelemetrySample, gains: dict[str, float]):
     """Convert signed raw ship-axis telemetry to calibrated body acceleration (m/s²)."""
     surge_gain = gains["surge_forward"] if sample.surge >= 0.0 else gains["surge_reverse"]
@@ -583,14 +608,14 @@ def _local_acceleration(sample: TelemetrySample, gains: dict[str, float]):
     ]
 
 
-def _world_acceleration(sample: TelemetrySample, gains: dict[str, float], angles_degrees=True):
+def _world_acceleration(sample: TelemetrySample, gains: dict[str, float], angles_degrees=False):
     body_accel = _local_acceleration(sample, gains)
     body_to_world = rotation_matrix(sample.yaw, sample.pitch, sample.roll, angles_degrees)
     return mat_vec(body_to_world, body_accel)
 
 
 def _trapezoid_world_acceleration(previous: TelemetrySample, current: TelemetrySample,
-                                  gains: dict[str, float], angles_degrees=True):
+                                  gains: dict[str, float], angles_degrees=False):
     """Average world-frame acceleration at the interval endpoints."""
     a0 = _world_acceleration(previous, gains, angles_degrees)
     a1 = _world_acceleration(current, gains, angles_degrees)
@@ -621,7 +646,7 @@ def _solve_linear_system(matrix, rhs):
     return [work[i][-1] for i in range(n)]
 
 
-def fit_universal_calibration(samples: list[TelemetrySample], angles_degrees=True):
+def fit_universal_calibration(samples: list[TelemetrySample], angles_degrees=False):
     """Fit current ship/build acceleration scales from a controlled zero-speed run.
 
     Memory channels are treated as raw signed telemetry values, not assumed to be
@@ -812,7 +837,7 @@ def fit_universal_calibration(samples: list[TelemetrySample], angles_degrees=Tru
 class VectorEstimator:
     """Estimate local ship velocity using per-current-build gains learned in-game."""
 
-    def __init__(self, calibration=None, angles_degrees=True):
+    def __init__(self, calibration=None, angles_degrees=False):
         self.angles_degrees = angles_degrees
         self.calibration = self._valid_profile(calibration)
         self.v_world = None
@@ -1004,7 +1029,7 @@ class TelemetryCsvLogger:
     FIELDS = [
         "timestamp_local", "elapsed_s", "event", "pid", "speed_mps",
         "sway_raw", "heave_raw", "surge_raw", "pitch", "roll", "yaw",
-        "heading_status_deg", "eng_pips", "current_mass_t", "fuel_main_t",
+        "heading_status_deg", "sys_pips", "eng_pips", "wep_pips", "current_mass_t", "fuel_main_t",
         "fuel_reservoir_t", "cargo_t", "ship", "ship_id", "ship_name",
         "ship_ident", "profile_key", "mobility_fingerprint", "engine_blueprint",
         "engine_level", "engine_optimal_mass_t", "engine_performance_pct",
@@ -1041,7 +1066,9 @@ class TelemetryCsvLogger:
             "roll": roll,
             "yaw": yaw,
             "heading_status_deg": state.get("heading_deg", ""),
+            "sys_pips": state.get("sys_pips", ""),
             "eng_pips": state.get("eng_pips", ""),
+            "wep_pips": state.get("wep_pips", ""),
             "current_mass_t": state.get("current_mass_t", ""),
             "fuel_main_t": state.get("fuel_main_t", ""),
             "fuel_reservoir_t": state.get("fuel_reservoir_t", ""),
@@ -1097,8 +1124,9 @@ def format_ship_context_debug(state):
         f"  Fuel main / reservoir: {state.get('fuel_main_t')!r} / {state.get('fuel_reservoir_t')!r} t",
         f"  Cargo mass: {state.get('cargo_t')!r} t",
         f"  Current mass estimate: {state.get('current_mass_t')!r} t",
-        f"  ENG pips: {state.get('eng_pips')!r}",
+        f"  SYS/ENG/WEP pips: {state.get('sys_pips')!r} / {state.get('eng_pips')!r} / {state.get('wep_pips')!r}",
         f"  Heading: {state.get('heading_deg')!r}",
+        "  Pointer attitude: raw P/R/Y floats; Settings selects radians (default) or degrees",
         f"  Mobility fingerprint: {state.get('mobility_fingerprint') or '—'}",
         f"  Profile key: {state.get('profile_identity') or '—'}",
         f"  Main engines: {json.dumps(engine, ensure_ascii=False)}",
@@ -1236,9 +1264,9 @@ class TelemetryWorker(threading.Thread):
                         sway=0.18 * math.sin(t * 0.55),
                         heave=0.07 * math.sin(t * 0.9),
                         surge=0.13 * math.cos(t * 0.42),
-                        pitch=4.0 * math.sin(t * 0.18),
-                        roll=8.0 * math.sin(t * 0.22),
-                        yaw=(t * 7.0) % 360.0,
+                        pitch=math.radians(4.0 * math.sin(t * 0.18)),
+                        roll=math.radians(8.0 * math.sin(t * 0.22)),
+                        yaw=math.radians((t * 7.0) % 360.0),
                         timestamp=tick,
                         source="DEMO",
                     )
@@ -1380,6 +1408,10 @@ class FlightVectorHUD:
     def __init__(self, demo=False):
         self.settings = DEFAULT_SETTINGS.copy()
         self.settings.update(load_json(SETTINGS_FILE, {}))
+        # Legacy 0.7.1 saved a degree flag without a verified unit choice.
+        # Default those settings to radians, but preserve an explicit 0.7.2 choice.
+        self.settings["rotation_unit"] = rotation_unit_from_settings(self.settings)
+        self.settings["angles_degrees"] = self.settings["rotation_unit"] == "degrees"
         try:
             self.offsets = parse_offsets_json(DEFAULT_OFFSETS)
         except Exception as exc:
@@ -1438,7 +1470,7 @@ class FlightVectorHUD:
 
         self.root = tk.Tk()
         self.root.title(APP_NAME)
-        self.root.geometry("800x286+52+64")
+        self.root.geometry("800x310+52+64")
         self.root.resizable(False, False)
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
@@ -1448,7 +1480,7 @@ class FlightVectorHUD:
         except tk.TclError:
             pass
 
-        self.canvas = tk.Canvas(self.root, width=800, height=286, bg=self.BG,
+        self.canvas = tk.Canvas(self.root, width=800, height=310, bg=self.BG,
                                 highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         self.latest_sample = None
@@ -1691,7 +1723,7 @@ class FlightVectorHUD:
             previous_sample = self.estimator.last_sample
             try:
                 profile, final_vector = fit_universal_calibration(
-                    samples, self.settings.get("angles_degrees", True)
+                    samples, self.settings.get("angles_degrees", False)
                 )
                 if not isinstance(final_vector, (list, tuple)) or len(final_vector) != 3:
                     raise ValueError("Расчётный модуль не вернул трёхкомпонентный начальный вектор")
@@ -1977,15 +2009,18 @@ class FlightVectorHUD:
                         color if valid else self.WARN, 7, "center", "bold")
 
     def _draw_vector_view(self, x, y, w, h, vector, valid):
-        """Compact 3D vector compass; signed X/Y/Z speed readouts sit around the arrow."""
+        """Live vector view plus independent raw telemetry monitor.
+
+        The vector may be unavailable while a profile is missing, but live game
+        speed, translation inputs and attitude must remain visible regardless.
+        """
         c = self.canvas
         c.create_rectangle(x, y, x + w, y + h, fill=self.PANEL, outline=self.PANEL_EDGE, width=1)
         self._draw_text(x + 12, y + 13, "ВЕКТОР ДВИЖЕНИЯ", self.TEXT, 9, "w", "bold")
         self._draw_text(x + w - 12, y + 13, "СКОРОСТЬ ПО ОСЯМ  •  м/с", self.MUTED, 7, "e")
 
-        cx, cy = x + w * 0.50, y + h * 0.53
-        radius = min(w * 0.15, h * 0.32)
-        # Isometric body-frame basis: X=right, Y=up, Z=forward.
+        cx, cy = x + w * 0.50, y + 91
+        radius = 52
         basis = {
             "X": (0.82, 0.42),
             "Y": (0.00, -0.96),
@@ -2012,39 +2047,67 @@ class FlightVectorHUD:
 
         vx, vy, vz = vector
         values = {"X": vx, "Y": vy, "Z": vz}
-        # Three small readouts are deliberately anchored around the central arrow.
         badges = {
-            "X": (cx + radius * 1.02, cy + radius * 0.60, axis_colors["X"]),
-            "Y": (cx - radius * 0.58, cy - radius * 0.78, axis_colors["Y"]),
-            "Z": (cx + radius * 1.03, cy - radius * 0.78, axis_colors["Z"]),
+            "X": (cx + radius * 1.07, cy + radius * 0.68, axis_colors["X"]),
+            "Y": (cx - radius * 0.72, cy - radius * 0.94, axis_colors["Y"]),
+            "Z": (cx + radius * 1.10, cy - radius * 0.94, axis_colors["Z"]),
         }
         for axis, (bx, by, color) in badges.items():
             shown = f"{values[axis]:+.1f}" if valid and values[axis] is not None else "—"
             label = f"{axis}  {shown}"
-            box_w, box_h = 78, 20
+            box_w, box_h = 70, 19
             c.create_rectangle(bx - box_w / 2, by - box_h / 2,
                                bx + box_w / 2, by + box_h / 2,
                                fill="#071522", outline=color, width=1)
             self._draw_text(bx, by, label, color if valid else self.WARN, 8, "center", "bold")
 
-        if valid:
+        if valid and all(v is not None for v in (vx, vy, vz)):
             total = max(1e-6, math.sqrt(vx * vx + vy * vy + vz * vz))
-            px = (basis["X"][0] * vx + basis["Y"][0] * vy + basis["Z"][0] * vz) / total * radius * 0.78
-            py = (basis["X"][1] * vx + basis["Y"][1] * vy + basis["Z"][1] * vz) / total * radius * 0.78
+            px = (basis["X"][0] * vx + basis["Y"][0] * vy + basis["Z"][0] * vz) / total * radius * 0.72
+            py = (basis["X"][1] * vx + basis["Y"][1] * vy + basis["Z"][1] * vz) / total * radius * 0.72
             ex, ey = cx + px, cy + py
             if total > 0.5:
                 c.create_line(cx, cy, ex, ey, fill=self.ACCENT, width=4,
-                              arrow=tk.LAST, arrowshape=(12, 14, 6), capstyle=tk.ROUND)
+                              arrow=tk.LAST, arrowshape=(11, 13, 5), capstyle=tk.ROUND)
                 c.create_oval(ex - 4, ey - 4, ex + 4, ey + 4,
                               fill=self.ACCENT, outline="#eafff8", width=1)
             azimuth = math.degrees(math.atan2(vx, vz))
             elevation = math.degrees(math.asin(max(-1.0, min(1.0, vy / total))))
-            self._draw_text(x + 12, y + h - 12,
-                            f"ВЕКТОР {total:.1f} м/с   •   АЗИМУТ {azimuth:+.0f}°   •   УГОЛ {elevation:+.0f}°",
-                            self.ACCENT, 7, "w", "bold")
+            vec_line = f"ВЕКТОР {total:.1f} м/с  •  АЗИМУТ {azimuth:+.0f}°  •  УГОЛ {elevation:+.0f}°"
+            vec_color = self.ACCENT
         else:
-            self._draw_text(cx, y + h - 12, "ОЖИДАНИЕ КАЛИБРОВКИ КОРАБЛЯ",
-                            self.WARN, 7, "center", "bold")
+            vec_line = "НАПРАВЛЕНИЕ ПОКА НЕ РАССЧИТАНО  •  СКОРОСТЬ И СЫРЫЕ КАНАЛЫ НИЖЕ"
+            vec_color = self.WARN
+        self._draw_text(x + 12, y + 151, vec_line, vec_color, 6, "w", "bold")
+
+        sample = self.latest_sample
+        channels = [
+            ("X / SWAY", sample.sway if sample is not None else None, self.ACCENT2),
+            ("Y / HEAVE", sample.heave if sample is not None else None, "#b8a5ff"),
+            ("Z / SURGE", sample.surge if sample is not None else None, "#f4c66b"),
+        ]
+        cell_gap = 10
+        cell_w = (w - 24 - cell_gap * 2) / 3
+        for i, (label, value, color) in enumerate(channels):
+            left = x + 12 + i * (cell_w + cell_gap)
+            shown = f"{value:+.3f} G" if value is not None else "— G"
+            self._draw_text(left, y + 169, f"{label}   {shown}", color, 6, "w", "bold")
+            bar_left, bar_right, bar_y = left + 2, left + cell_w - 3, y + 185
+            mid = (bar_left + bar_right) / 2
+            c.create_line(bar_left, bar_y, bar_right, bar_y, fill="#23394c", width=5, capstyle=tk.ROUND)
+            c.create_line(mid, bar_y - 5, mid, bar_y + 5, fill="#7891a7", width=1)
+            if value is not None:
+                endpoint = mid + max(-1.0, min(1.0, float(value))) * ((bar_right - bar_left) / 2)
+                c.create_line(mid, bar_y, endpoint, bar_y, fill=color, width=5, capstyle=tk.ROUND)
+                c.create_oval(endpoint - 3, bar_y - 3, endpoint + 3, bar_y + 3, fill=color, outline="")
+
+        if sample is not None:
+            # Raw pointer values remain visible, so live response is inspectable
+            # without silently assuming angle units. DEG* is a converted view.
+            attitude = attitude_readout(sample, self.settings.get("angles_degrees", False))
+            self._draw_text(x + 12, y + 214, attitude, "#c9b9ff", 6, "w", "bold")
+        else:
+            self._draw_text(x + 12, y + 214, "ATTITUDE   PITCH —   ROLL —   YAW —", self.MUTED, 7, "w")
 
     def _ship_display_name(self, raw):
         names = {
@@ -2066,6 +2129,7 @@ class FlightVectorHUD:
         if not state or not state.get("ship"):
             self._draw_text(x + 10, y + 58, "ОЖИДАНИЕ JOURNAL LOADOUT", self.WARN, 8, "w", "bold")
             self._draw_text(x + 10, y + 78, "Вектор доступен после чтения телеметрии", self.MUTED, 7, "w")
+            self._draw_pips_panel(x, y + 146, w, state or {})
             return
 
         self._draw_text(x + 10, y + 38, self._ship_display_name(state.get("ship")), self.ACCENT2, 10, "w", "bold")
@@ -2083,7 +2147,7 @@ class FlightVectorHUD:
         if fuel is not None: stats.append(f"ТОПЛИВО {fuel:.1f} т")
         if cargo is not None: stats.append(f"ГРУЗ {cargo:.0f} т")
         self._draw_text(x + 10, y + 82, "   |   ".join(stats) if stats else "ТТХ ожидают Status.json",
-                        self.TEXT, 7, "w", "bold")
+                        self.TEXT, 6, "w", "bold")
 
         engine = state.get("engine") or {}
         engine_label = str(engine.get("blueprint") or "штатные двигатели")
@@ -2094,21 +2158,10 @@ class FlightVectorHUD:
             modifiers.append(f"OPT {engine['optimal_mass_t']:.0f} т")
         if engine.get("performance_pct") is not None:
             modifiers.append(f"PERF {engine['performance_pct']:.0f}%")
-        self._draw_text(x + 10, y + 112, "ДВИГАТЕЛИ", self.MUTED, 6, "w", "bold")
-        self._draw_text(x + 10, y + 128, engine_label[:28] + ("  " + " / ".join(modifiers) if modifiers else ""),
-                        self.ACCENT2, 7, "w")
-
-        eng = state.get("eng_pips")
-        heading = state.get("heading_deg")
-        pips_text = f"ENG {eng:.1f}/4" if eng is not None else "ENG —"
-        heading_text = f"КУРС {heading:.0f}°" if heading is not None else "КУРС —"
-        self._draw_text(x + 10, y + 158, pips_text, self.TEXT, 8, "w", "bold")
-        self._draw_text(x + w - 10, y + 158, heading_text, self.MUTED, 7, "e")
-        if eng is not None:
-            start_x, bar_y, bar_w = x + 10, y + 173, w - 20
-            c.create_rectangle(start_x, bar_y, start_x + bar_w, bar_y + 6, fill="#1c3143", outline="")
-            c.create_rectangle(start_x, bar_y, start_x + bar_w * max(0.0, min(1.0, eng / 4.0)),
-                               bar_y + 6, fill=self.ACCENT, outline="")
+        self._draw_text(x + 10, y + 108, "ДВИГАТЕЛИ", self.MUTED, 6, "w", "bold")
+        self._draw_text(x + 10, y + 123, engine_label[:26] + ("  " + " / ".join(modifiers) if modifiers else ""),
+                        self.ACCENT2, 6, "w")
+        self._draw_pips_panel(x, y + 145, w, state)
 
         profile = state.get("profile_key") or "FID/ShipID —"
         fingerprint = (state.get("mobility_fingerprint") or "")[:8]
@@ -2120,49 +2173,85 @@ class FlightVectorHUD:
                         f"{profile}  /  FIT {fingerprint or '—'}  /  {profile_status}",
                         profile_color, 6, "w", "bold")
 
+    def _draw_pips_panel(self, x, y, w, state):
+        """Show all three live distributor pips from Status.json, not ENG alone."""
+        c = self.canvas
+        pips = [
+            ("SYS", state.get("sys_pips"), "#69c9ff"),
+            ("ENG", state.get("eng_pips"), self.ACCENT),
+            ("WEP", state.get("wep_pips"), "#f4c66b"),
+        ]
+        gap = 7
+        cell_w = (w - 20 - gap * 2) / 3
+        for i, (label, value, color) in enumerate(pips):
+            left = x + 10 + i * (cell_w + gap)
+            shown = f"{value:.1f}" if value is not None else "—"
+            self._draw_text(left, y + 7, f"{label} {shown}/4", color, 7, "w", "bold")
+            bar_y = y + 20
+            c.create_rectangle(left, bar_y, left + cell_w, bar_y + 6, fill="#1c3143", outline="")
+            if value is not None:
+                fill_w = cell_w * max(0.0, min(1.0, float(value) / 4.0))
+                c.create_rectangle(left, bar_y, left + fill_w, bar_y + 6, fill=color, outline="")
+
     def _draw(self):
         if self._closed:
             return
         c = self.canvas
         c.delete("all")
-        c.create_rectangle(0, 0, 800, 286, fill=self.BG, outline=self.PANEL_EDGE, width=1)
-        c.create_rectangle(0, 0, 800, 34, fill="#0b1a2a", outline="")
+        c.create_rectangle(0, 0, 800, 310, fill=self.BG, outline=self.PANEL_EDGE, width=1)
+        c.create_rectangle(0, 0, 800, 36, fill="#0b1a2a", outline="")
         mode_tag = "  •  DEMO" if self.demo else ""
-        self._draw_text(12, 11, f"ED / FLIGHT VECTOR  •  0.7.1{mode_tag}", self.TEXT, 9, "w", "bold")
-        self._draw_text(12, 25, "DIRECTION OF TRAVEL  •  BODY-FRAME VELOCITY", self.MUTED, 6, "w")
+        self._draw_text(12, 11, f"ED / FLIGHT VECTOR  •  0.7.2{mode_tag}", self.TEXT, 9, "w", "bold")
+        self._draw_text(12, 26, "LIVE TELEMETRY  •  BODY-FRAME VELOCITY  •  RAW INPUTS", self.MUTED, 6, "w")
 
-        speed = self.latest_sample.speed if self.latest_sample is not None else None
+        sample = self.latest_sample
+        now = time.monotonic()
+        sample_age = max(0.0, now - sample.timestamp) if sample is not None else None
+        live = sample is not None and sample_age is not None and sample_age <= 0.25
+        source = getattr(self.worker, "source", None)
+        pid = getattr(source, "pid", None) if source is not None else None
+        if self.demo:
+            connection_text, connection_color = "DEMO TELEMETRY", self.ACCENT2
+        elif live:
+            connection_text = f"LIVE  •  ELITE DANGEROUS  •  PID {pid or '—'}  •  {sample_age * 1000:.0f} ms"
+            connection_color = self.ACCENT
+        elif source is not None and getattr(source, "last_pid", None):
+            connection_text = f"GAME FOUND  •  WAITING TELEMETRY  •  PID {source.last_pid}"
+            connection_color = self.WARN
+        else:
+            connection_text, connection_color = "WAITING FOR ELITE DANGEROUS", self.WARN
+        c.create_oval(584, 7, 592, 15, fill=connection_color, outline="")
+        self._draw_text(780, 11, connection_text[:48], connection_color, 7, "e", "bold")
+
+        speed = sample.speed if sample is not None else None
         vector_valid = bool(self.latest_vector.get("valid", False)) and not self.worker.calibration_active
         vector_speed = self.latest_vector.get("vector_speed") if vector_valid else None
         if self.worker.calibration_active:
             count, duration = self.worker.calibration_progress()
-            display_status = f"КАЛИБРОВКА {duration:.0f}с / {count}"
-        elif self.latest_sample is None and not self.demo:
-            display_status = (self.status or "ОЖИДАНИЕ ИГРЫ")[:27]
+            vector_status = f"КАЛИБРОВКА {duration:.0f}с / {count} ИЗМЕРЕНИЙ"
         elif self.calibration_state != "SAVED":
-            display_status = "НУЖНА КАЛИБРОВКА КОРАБЛЯ"
+            vector_status = "ВХОДНЫЕ ДАННЫЕ LIVE  •  НУЖНА КАЛИБРОВКА ВЕКТОРА"
         elif not vector_valid:
-            display_status = "ВЫРОВНЯЙ НОС И НАЖМИ F10"
+            vector_status = "ПРОФИЛЬ ЕСТЬ  •  НАЖМИ CTRL+SHIFT+F10 ДЛЯ ПРИВЯЗКИ"
         else:
-            display_status = f"ВЕКТОР АКТИВЕН  {self.latest_vector.get('confidence', 0):.0f}%"
-        self._draw_text(620, 11, display_status[:28], self.ACCENT if vector_valid else self.WARN, 7, "e", "bold")
-        speed_line = (f"GAME {speed:.1f}   /   VECTOR {vector_speed:.1f} м/с" if speed is not None and vector_speed is not None
-                      else (f"GAME {speed:.1f} м/с   /   VECTOR —" if speed is not None else "GAME —   /   VECTOR —"))
-        self._draw_text(620, 25, speed_line, self.TEXT, 7, "e", "bold")
+            vector_status = f"ВЕКТОР ACTIVE  •  CONFIDENCE {self.latest_vector.get('confidence', 0):.0f}%"
+        speed_line = (f"GAME {speed:.1f} m/s  •  VECTOR {vector_speed:.1f} m/s" if speed is not None and vector_speed is not None
+                      else (f"GAME {speed:.1f} m/s  •  VECTOR —" if speed is not None else "GAME —  •  VECTOR —"))
+        self._draw_text(780, 26, f"{vector_status[:39]}   |   {speed_line}", self.TEXT, 6, "e", "bold")
 
-        body_y, body_h = 42, 218
+        body_y, body_h = 44, 250
         self._draw_vector_view(10, body_y, 490, body_h,
                                (self.latest_vector.get("sway", 0.0),
                                 self.latest_vector.get("heave", 0.0),
                                 self.latest_vector.get("surge", 0.0)), vector_valid)
         self._draw_ship_panel(510, body_y, 280, body_h, self.ship_context)
 
-        c.create_rectangle(10, 266, 790, 282, fill="#0b1a2a", outline=self.PANEL_EDGE, width=1)
-        self._draw_text(18, 274,
-                        "X RIGHT/LEFT   •   Y UP/DOWN   •   Z FORWARD/REVERSE   •   F7 SETTINGS   •   F9 CLICK-THROUGH   •   F10 ALIGN   •   F12 CAL",
-                        self.MUTED, 6, "w")
+        c.create_rectangle(10, 300, 790, 307, fill="#0b1a2a", outline=self.PANEL_EDGE, width=1)
+        self._draw_text(16, 304,
+                        "Ctrl+Shift+F7 SETTINGS   •   F8 SHOW/HIDE   •   F9 CLICK-THROUGH   •   F10 ALIGN   •   F11 EXIT   •   F12 CAL",
+                        self.MUTED, 5, "w")
         mode = "CLICK-THROUGH ON" if self.click_through else "CLICK-THROUGH OFF"
-        self._draw_text(782, 274, mode, self.ACCENT if self.click_through else self.WARN, 6, "e", "bold")
+        self._draw_text(784, 304, mode, self.ACCENT if self.click_through else self.WARN, 5, "e", "bold")
 
         if not self.click_through:
             c.create_rectangle(738, 3, 770, 31, fill="#13283b", outline="#31516b")
@@ -2243,12 +2332,30 @@ class FlightVectorHUD:
                  font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
         tk.Label(
             win,
-            text=("0.7.1: компактный индикатор. Стрелка показывает фактический вектор движения, "
-                  "а три подписанных значения X/Y/Z расположены вокруг неё. Все значения — "
-                  "скорость в м/с относительно корпуса; ускорение на HUD не выводится."),
+            text=("0.7.2: LIVE показывает состояние процесса и сырые каналы телеметрии независимо от калибровки. "
+                  "Центральный вектор и X/Y/Z — вычисленная скорость в м/с относительно корпуса. "
+                  "INPUT G и ATTITUDE — исходные игровые данные для проверки входящего сигнала. "
+                  "PITCH/ROLL/YAW показываются в RAW; выбранная трактовка углов влияет на расчёт и помечается отдельно."),
             bg=self.BG, fg=self.MUTED, justify="left", wraplength=460,
             font=("Segoe UI", 9),
         ).pack(anchor="w", padx=18, pady=(0, 10))
+
+        rotation_unit_var = tk.StringVar(value=self.settings.get("rotation_unit", "radians"))
+        self.rotation_unit_var = rotation_unit_var
+        unit_box = tk.Frame(win, bg="#0b1a2a", highlightbackground=self.PANEL_EDGE, highlightthickness=1)
+        unit_box.pack(fill="x", padx=18, pady=(0, 8))
+        tk.Label(unit_box, text="ЕДИНИЦЫ УГЛОВ ДЛЯ РАСЧЁТА PITCH / ROLL / YAW",
+                 bg="#0b1a2a", fg=self.TEXT, font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=10, pady=(7, 2))
+        for value, label in (("radians", "Радианы (по умолчанию)"), ("degrees", "Градусы")):
+            tk.Radiobutton(
+                unit_box, text=label, value=value, variable=rotation_unit_var,
+                bg="#0b1a2a", fg=self.TEXT, selectcolor="#17334a",
+                activebackground="#0b1a2a", activeforeground=self.ACCENT,
+                font=("Segoe UI", 8), anchor="w"
+            ).pack(anchor="w", padx=12, pady=1)
+        tk.Label(unit_box, text="RAW P/R/Y остаются видимыми в основном HUD. Изменение единиц не удаляет калибровку, но сбрасывает направление: проверь ориентацию и нажми Ctrl+Shift+F10.",
+                 bg="#0b1a2a", fg=self.MUTED, justify="left", wraplength=460,
+                 font=("Segoe UI", 7)).pack(anchor="w", padx=10, pady=(2, 8))
 
         if self.estimator.calibrated:
             gains = self.estimator.calibration["gains_mps2_per_raw"]
@@ -2341,6 +2448,23 @@ class FlightVectorHUD:
 
         def save_close():
             self.settings["alpha"] = float(alpha_var.get())
+            selected_unit = rotation_unit_var.get()
+            if selected_unit not in ("radians", "degrees"):
+                selected_unit = "radians"
+            unit_changed = selected_unit != self.settings.get("rotation_unit", "radians")
+            self.settings["rotation_unit"] = selected_unit
+            self.settings["angles_degrees"] = selected_unit == "degrees"
+            self.estimator.angles_degrees = self.settings["angles_degrees"]
+            if unit_changed:
+                self.estimator.reset()
+                self.latest_vector = {
+                    "speed": self.latest_sample.speed if self.latest_sample else 0.0,
+                    "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
+                    "valid": False, "confidence": 0.0, "drift_pct": 0.0,
+                    "state": "УГЛЫ ПЕРЕКЛЮЧЕНЫ • НУЖНА ПРИВЯЗКА F10",
+                }
+                self._set_lifecycle(vector_state="NEEDS_ALIGNMENT" if self.estimator.calibrated else "BLOCKED_CALIBRATION",
+                                    detail=f"rotation units changed to {selected_unit}; vector reset, calibration retained")
             try:
                 self.root.attributes("-alpha", self.settings["alpha"])
             except tk.TclError:
