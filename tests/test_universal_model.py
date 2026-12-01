@@ -152,6 +152,28 @@ class UniversalVectorModelTests(unittest.TestCase):
         self.assertAlmostEqual(output["speed"], 50.0, places=6)
         self.assertAlmostEqual(output["vector_speed"], 50.0, places=6)
 
+    def test_local_velocity_flips_to_reverse_after_180_degree_yaw(self):
+        profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
+        estimator = hud.VectorEstimator(profile)
+        first = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 0, 0.0)
+        estimator.align_to_ship(first)
+        turned = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 180.0, 0.05)
+        output = estimator.update(turned)
+        self.assertTrue(output["valid"])
+        self.assertAlmostEqual(output["surge"], -100.0, places=5)
+        self.assertAlmostEqual(output["vector_speed"], 100.0, places=5)
+
+    def test_local_vertical_velocity_reverses_after_180_degree_roll(self):
+        profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
+        estimator = hud.VectorEstimator(profile)
+        first = hud.TelemetrySample(20.0, 0, 0, 0, 0, 0, 0, 0.0)
+        self.assertTrue(estimator.set_calibration(profile, [0.0, 20.0, 0.0], first))
+        rolled = hud.TelemetrySample(20.0, 0, 0, 0, 0, 180.0, 0, 0.05)
+        output = estimator.update(rolled)
+        self.assertTrue(output["valid"])
+        self.assertAlmostEqual(output["heave"], -20.0, places=5)
+        self.assertAlmostEqual(output["vector_speed"], 20.0, places=5)
+
     def test_set_calibration_confirms_activation_and_rejects_invalid_vector(self):
         profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
         estimator = hud.VectorEstimator()

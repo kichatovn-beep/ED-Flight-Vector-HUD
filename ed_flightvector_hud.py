@@ -28,8 +28,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
 
+from ship_state import EliteFilesReader, ShipProfileManager
+
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.6.3-PROCESS-DETECTION-DIAGNOSTICS"
+APP_VERSION = "0.7.0-LOCAL-VELOCITY-HUD"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -57,7 +59,7 @@ def write_debug_report(lines: list[str]):
         pass
 
 DEFAULT_SETTINGS = {
-    "display_range": 500.0,
+    "display_range": 150.0,
         "alpha": 0.94,
     "poll_hz": 30,
     "angles_degrees": True,
@@ -1004,7 +1006,12 @@ class TelemetryCsvLogger:
 
     FIELDS = [
         "timestamp_local", "elapsed_s", "event", "pid", "speed_mps",
-        "sway_raw", "heave_raw", "surge_raw", "pitch", "roll", "yaw", "detail",
+        "sway_raw", "heave_raw", "surge_raw", "pitch", "roll", "yaw",
+        "heading_status_deg", "eng_pips", "current_mass_t", "fuel_main_t",
+        "fuel_reservoir_t", "cargo_t", "ship", "ship_id", "ship_name",
+        "ship_ident", "profile_key", "mobility_fingerprint", "engine_blueprint",
+        "engine_level", "engine_optimal_mass_t", "engine_performance_pct",
+        "status_timestamp", "detail",
     ]
 
     def __init__(self):
@@ -1021,7 +1028,9 @@ class TelemetryCsvLogger:
         self._file.flush()
 
     def _write(self, *, event, pid="", speed="", sway="", heave="", surge="",
-               pitch="", roll="", yaw="", detail=""):
+               pitch="", roll="", yaw="", ship_state=None, detail=""):
+        state = ship_state or {}
+        engine = state.get("engine") or {}
         self._writer.writerow({
             "timestamp_local": datetime.now().astimezone().isoformat(timespec="milliseconds"),
             "elapsed_s": f"{time.monotonic() - self.started:.3f}",
@@ -1034,6 +1043,23 @@ class TelemetryCsvLogger:
             "pitch": pitch,
             "roll": roll,
             "yaw": yaw,
+            "heading_status_deg": state.get("heading_deg", ""),
+            "eng_pips": state.get("eng_pips", ""),
+            "current_mass_t": state.get("current_mass_t", ""),
+            "fuel_main_t": state.get("fuel_main_t", ""),
+            "fuel_reservoir_t": state.get("fuel_reservoir_t", ""),
+            "cargo_t": state.get("cargo_t", ""),
+            "ship": state.get("ship", ""),
+            "ship_id": state.get("ship_id", ""),
+            "ship_name": state.get("ship_name", ""),
+            "ship_ident": state.get("ship_ident", ""),
+            "profile_key": state.get("profile_key", ""),
+            "mobility_fingerprint": state.get("mobility_fingerprint", ""),
+            "engine_blueprint": engine.get("blueprint", ""),
+            "engine_level": engine.get("level", ""),
+            "engine_optimal_mass_t": engine.get("optimal_mass_t", ""),
+            "engine_performance_pct": engine.get("performance_pct", ""),
+            "status_timestamp": state.get("status_timestamp", ""),
             "detail": detail,
         })
         now = time.monotonic()
@@ -1044,12 +1070,12 @@ class TelemetryCsvLogger:
     def event(self, event, detail="", pid=""):
         self._write(event=event, detail=detail, pid=pid)
 
-    def sample(self, sample: TelemetrySample, pid):
+    def sample(self, sample: TelemetrySample, pid, ship_state=None):
         self._write(
             event="SAMPLE", pid=pid, speed=f"{sample.speed:.6f}",
             sway=f"{sample.sway:.8f}", heave=f"{sample.heave:.8f}",
             surge=f"{sample.surge:.8f}", pitch=f"{sample.pitch:.6f}",
-            roll=f"{sample.roll:.6f}", yaw=f"{sample.yaw:.6f}",
+            roll=f"{sample.roll:.6f}", yaw=f"{sample.yaw:.6f}", ship_state=ship_state,
         )
 
     def close(self):
@@ -1060,9 +1086,33 @@ class TelemetryCsvLogger:
             pass
 
 
+def format_ship_context_debug(state):
+    if not state:
+        return ["Ship state: unavailable"]
+    engine = state.get("engine") or {}
+    return [
+        "Ship state (read-only Journal/Status):",
+        f"  Commander FID: {state.get('fid') or '—'}",
+        f"  Ship: {state.get('ship') or '—'}",
+        f"  ShipID: {state.get('ship_id') or '—'}",
+        f"  Ship name / ident: {state.get('ship_name') or '—'} / {state.get('ship_ident') or '—'}",
+        f"  Unladen mass: {state.get('unladen_mass_t')!r} t",
+        f"  Fuel main / reservoir: {state.get('fuel_main_t')!r} / {state.get('fuel_reservoir_t')!r} t",
+        f"  Cargo mass: {state.get('cargo_t')!r} t",
+        f"  Current mass estimate: {state.get('current_mass_t')!r} t",
+        f"  ENG pips: {state.get('eng_pips')!r}",
+        f"  Heading: {state.get('heading_deg')!r}",
+        f"  Mobility fingerprint: {state.get('mobility_fingerprint') or '—'}",
+        f"  Profile key: {state.get('profile_identity') or '—'}",
+        f"  Main engines: {json.dumps(engine, ensure_ascii=False)}",
+        f"  Journal directory: {state.get('journal_file') or 'not found'}",
+        f"  Status file: {state.get('status_file') or 'not found'}",
+    ]
+
+
 # ---------- Background telemetry worker ----------
 class TelemetryWorker(threading.Thread):
-    def __init__(self, offsets, poll_hz=30, demo=False):
+    def __init__(self, offsets, poll_hz=30, demo=False, state_reader=None):
         super().__init__(daemon=True)
         self.queue = queue.Queue(maxsize=2)
         self.stop_event = threading.Event()
@@ -1070,6 +1120,9 @@ class TelemetryWorker(threading.Thread):
         self.demo = demo
         self.source = None
         self.offsets = offsets
+        self.state_reader = state_reader or EliteFilesReader()
+        self.ship_state = {}
+        self.last_state_poll = 0.0
         self.error_text = "Ожидание EliteDangerous64.exe"
         self.zero_since = None
         self.last_debug_write = 0.0
@@ -1173,6 +1226,12 @@ class TelemetryWorker(threading.Thread):
                     self.error_text = str(exc)
             while not self.stop_event.is_set():
                 tick = time.monotonic()
+                if not self.demo and tick - self.last_state_poll >= 1.0:
+                    try:
+                        self.ship_state = self.state_reader.read()
+                    except Exception:
+                        pass
+                    self.last_state_poll = tick
                 if self.demo:
                     t = tick - started
                     sample = TelemetrySample(
@@ -1204,7 +1263,7 @@ class TelemetryWorker(threading.Thread):
                             try:
                                 if logger:
                                     self._log_status_change(logger, f"LIVE • PID {self.source.pid}", self.source.pid)
-                                    logger.sample(sample, self.source.pid)
+                                    logger.sample(sample, self.source.pid, self.ship_state)
                             except Exception as log_exc:
                                 self.log_path = f"Ошибка записи CSV: {log_exc}"
                             self._put_latest((sample, self.error_text))
@@ -1218,6 +1277,7 @@ class TelemetryWorker(threading.Thread):
                         self._put_latest((None, self.error_text))
                     if tick - self.last_debug_write >= 1.0:
                         debug_lines = self.source.diagnostics()
+                        debug_lines.extend(format_ship_context_debug(self.ship_state))
                         debug_lines.append(f"Continuous CSV log: {self.log_path or 'not available'}")
                         write_debug_report(debug_lines)
                         self.last_debug_write = tick
@@ -1255,12 +1315,45 @@ class FlightVectorHUD:
     ACCENT2 = "#69c9ff"
     WARN = "#f6c56d"
 
-    @staticmethod
-    def _load_calibration_profile():
-        """Load a valid profile from LocalAppData, migrating the legacy EXE-side file."""
+    def _load_calibration_profile(self=None):
+        """Load the exact ship profile, or migrate legacy profile when called standalone."""
+        # The no-instance path is retained for migration tests/tools and legacy scripts.
+        if self is None:
+            errors = []
+            for path in (CALIBRATION_FILE, LEGACY_CALIBRATION_FILE):
+                if not path.exists():
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    errors.append(f"{path}: {exc}")
+                    continue
+                if VectorEstimator._valid_profile(data) is None:
+                    errors.append(f"{path}: неподдерживаемая или повреждённая структура профиля")
+                    continue
+                if path != CALIBRATION_FILE:
+                    try:
+                        save_json_atomic_verified(CALIBRATION_FILE, data,
+                            validator=lambda value: VectorEstimator._valid_profile(value) is not None)
+                        return data, str(CALIBRATION_FILE), ""
+                    except Exception as exc:
+                        return data, str(path), f"миграция в LocalAppData не выполнена: {exc}"
+                return data, str(path), ""
+            return None, None, "; ".join(errors)
+
+        # When a specific ship is known, never apply a global calibration silently.
+        if self.ship_context and self.ship_context.get("profile_key"):
+            data, source, error = self.profile_manager.load(self.ship_context)
+            if data is not None and VectorEstimator._valid_profile(data) is not None:
+                self.current_profile_path = Path(source)
+                return data, source, error
+            self.current_profile_path = self.profile_manager.path_for(self.ship_context)
+            legacy_exists = CALIBRATION_FILE.exists() or LEGACY_CALIBRATION_FILE.exists()
+            note = "Старая общая калибровка сохранена отдельно; импортируйте её вручную для текущего корабля." if legacy_exists else ""
+            return None, str(self.current_profile_path) if self.current_profile_path else None, "; ".join(x for x in (error, note) if x)
+
         errors = []
-        candidates = [CALIBRATION_FILE, LEGACY_CALIBRATION_FILE]
-        for path in candidates:
+        for path in (CALIBRATION_FILE, LEGACY_CALIBRATION_FILE):
             if not path.exists():
                 continue
             try:
@@ -1278,12 +1371,55 @@ class FlightVectorHUD:
                         CALIBRATION_FILE, data,
                         validator=lambda value: VectorEstimator._valid_profile(value) is not None,
                     )
+                    self.current_profile_path = CALIBRATION_FILE
                     return data, str(CALIBRATION_FILE), ""
                 except Exception as exc:
-                    # Use the verified legacy file for this run; do not discard a valid profile.
+                    self.current_profile_path = path
                     return data, str(path), f"миграция в LocalAppData не выполнена: {exc}"
+            self.current_profile_path = path
             return data, str(path), ""
+        self.current_profile_path = CALIBRATION_FILE
         return None, None, "; ".join(errors)
+
+    def _active_calibration_path(self):
+        if getattr(self, "ship_context", None):
+            path = self.profile_manager.path_for(self.ship_context)
+            if path is not None:
+                return path
+        return CALIBRATION_FILE
+
+    def _activate_profile_for_ship(self, context):
+        """Switch estimator/profile only when the exact ship+mobility identity changes."""
+        if not context:
+            return
+        identity = context.get("profile_identity") or "NO_SHIP_IDENTITY"
+        self.ship_context = dict(context)
+        if identity == getattr(self, "active_profile_identity", None):
+            return
+        self.active_profile_identity = identity
+        if self.demo:
+            return
+        profile, source, error = self.profile_manager.load(context)
+        if profile is not None and VectorEstimator._valid_profile(profile) is not None:
+            self.estimator.set_calibration(profile)
+            self.current_profile_path = Path(source)
+            self.calibration_source = source
+            self.last_calibration_error = ""
+            self._set_lifecycle(calibration_state="SAVED", vector_state="NEEDS_ALIGNMENT",
+                                detail=f"loaded profile for {identity}")
+        else:
+            self.estimator.set_calibration(None)
+            self.current_profile_path = self.profile_manager.path_for(context) or CALIBRATION_FILE
+            self.calibration_source = str(self.current_profile_path)
+            legacy = CALIBRATION_FILE.exists() or LEGACY_CALIBRATION_FILE.exists()
+            self.last_calibration_error = error or ("Старая общая калибровка не применена автоматически: профиль должен соответствовать ShipID и двигателям." if legacy else "")
+            self._set_lifecycle(calibration_state="MISSING", vector_state="BLOCKED_CALIBRATION",
+                                detail=f"no matching ship profile for {identity}")
+            self.latest_vector = {"speed": self.latest_sample.speed if self.latest_sample else 0.0,
+                                  "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
+                                  "valid": False, "confidence": 0.0, "drift_pct": 0.0,
+                                  "state": "НУЖНА КАЛИБРОВКА ЭТОГО КОРАБЛЯ"}
+        self._draw()
 
     def _set_lifecycle(self, calibration_state=None, vector_state=None, detail=""):
         old_cal = getattr(self, "calibration_state", None)
@@ -1311,11 +1447,37 @@ class FlightVectorHUD:
         self.demo = demo
         USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.state_log = LifecycleStateLog(STATE_LOG_FILE)
+        self.ship_state_reader = EliteFilesReader()
+        self.ship_context = self.ship_state_reader.read(force=True)
+        if demo:
+            # Demo values are deliberately synthetic: they show every panel without
+            # implying that the demo has connected to a live commander or ship.
+            self.ship_context = {
+                "journal_available": True, "status_available": True,
+                "commander": "DEMO COMMANDER", "fid": "DEMO",
+                "ship": "lakonminer", "ship_id": "DEMO-01",
+                "ship_name": "VECTOR DEMO", "ship_ident": "DEMO",
+                "unladen_mass_t": 570.0, "fuel_main_t": 40.0,
+                "fuel_reservoir_t": 0.5, "cargo_t": 110.0,
+                "current_mass_t": 720.0, "heading_deg": 277.0,
+                "eng_pips": 2.5, "sys_pips": 1.0, "wep_pips": 0.5,
+                "status_timestamp": "DEMO", "module_count": 33,
+                "engine": {"item": "int_engine_size5_class5",
+                           "blueprint": "Engine_Dirty", "level": 5,
+                           "optimal_mass_t": 735.0, "performance_pct": 140.0,
+                           "health": 1.0, "on": True},
+                "profile_key": "DEMO:1",
+                "mobility_fingerprint": "DEMO-FIT-070",
+                "profile_identity": "DEMO:1:DEMO-FIT-070",
+            }
+        self.profile_manager = ShipProfileManager(USER_DATA_DIR)
+        self.active_profile_identity = self.ship_context.get("profile_identity") or "NO_SHIP_IDENTITY"
         saved_calibration, calibration_source, calibration_load_error = self._load_calibration_profile()
         self.estimator = VectorEstimator(saved_calibration, self.settings["angles_degrees"])
         self.calibration_state = "SAVED" if self.estimator.calibrated else ("INVALID" if calibration_load_error else "MISSING")
         self.vector_state = "NEEDS_ALIGNMENT" if self.estimator.calibrated else "BLOCKED_CALIBRATION"
         self.calibration_source = calibration_source or "нет"
+        self.current_profile_path = Path(calibration_source) if calibration_source else self._active_calibration_path()
         self.state_log.write(
             "APP_START", calibration_state=self.calibration_state, vector_state=self.vector_state,
             detail=f"version={APP_VERSION}; calibration_source={self.calibration_source}; load_error={calibration_load_error or 'none'}"
@@ -1329,11 +1491,12 @@ class FlightVectorHUD:
                 },
             }
             self.estimator.set_calibration(demo_profile)
-        self.worker = TelemetryWorker(self.offsets, self.settings["poll_hz"], demo=demo)
+        self.worker = TelemetryWorker(self.offsets, self.settings["poll_hz"], demo=demo,
+                                      state_reader=self.ship_state_reader)
 
         self.root = tk.Tk()
         self.root.title(APP_NAME)
-        self.root.geometry("840x385+80+100")
+        self.root.geometry("1160x402+80+100")
         self.root.resizable(False, False)
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
@@ -1343,12 +1506,12 @@ class FlightVectorHUD:
         except tk.TclError:
             pass
 
-        self.canvas = tk.Canvas(self.root, width=840, height=385, bg=self.BG,
+        self.canvas = tk.Canvas(self.root, width=1160, height=402, bg=self.BG,
                                 highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         self.latest_sample = None
         self.latest_vector = {"speed": 0.0, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0, "valid": False}
-        self.status = "DEMO • v0.6.2" if demo else "ОЖИДАНИЕ ИГРЫ • v0.6.2"
+        self.status = f"DEMO • {APP_VERSION}" if demo else f"ОЖИДАНИЕ ИГРЫ • {APP_VERSION}"
         self.notice_text = ""
         self.notice_until = 0.0
         self.last_calibration_error = calibration_load_error or ""
@@ -1368,6 +1531,7 @@ class FlightVectorHUD:
         self.hotkey_thread_id = None
         self._hotkey_stop = threading.Event()
         self._closed = False
+        self.calibration_context = None
         self._build_bindings()
         self.worker.start()
         self.root.after(30, self._poll_queue)
@@ -1591,10 +1755,17 @@ class FlightVectorHUD:
                     raise ValueError("Расчётный модуль не вернул трёхкомпонентный начальный вектор")
                 if not all(math.isfinite(float(value)) for value in final_vector):
                     raise ValueError("Начальный вектор содержит NaN/Inf")
-                read_back = save_json_atomic_verified(
-                    CALIBRATION_FILE, profile,
-                    validator=lambda value: VectorEstimator._valid_profile(value) is not None,
-                )
+                active_path = self._active_calibration_path()
+                if active_path != CALIBRATION_FILE:
+                    active_path = self.profile_manager.save(self.calibration_context or self.ship_context, profile)
+                    read_back = json.loads(active_path.read_text(encoding="utf-8"))
+                    if VectorEstimator._valid_profile(read_back) is None:
+                        raise ValueError("Профиль корабля записан, но не прошёл проверку расчётного модуля")
+                else:
+                    read_back = save_json_atomic_verified(
+                        active_path, profile,
+                        validator=lambda value: VectorEstimator._valid_profile(value) is not None,
+                    )
                 if read_back.get("gains_mps2_per_raw") != profile.get("gains_mps2_per_raw"):
                     raise ValueError("Проверка файла: коэффициенты после повторного чтения не совпадают")
                 activated = self.estimator.set_calibration(read_back, final_vector, samples[-1])
@@ -1608,7 +1779,8 @@ class FlightVectorHUD:
                         + str(candidate_vector.get("state", "неизвестное состояние"))
                     )
                 self.latest_vector = candidate_vector
-                self.calibration_source = str(CALIBRATION_FILE)
+                self.calibration_source = str(active_path)
+                self.current_profile_path = active_path
                 self._set_lifecycle(calibration_state="SAVED", vector_state="ACTIVE",
                                     detail="profile atomically saved, read back, validated, and accepted by estimator")
                 metrics = read_back["metrics"]
@@ -1618,7 +1790,7 @@ class FlightVectorHUD:
                 self.notice_until = time.monotonic() + 12.0
                 self.last_calibration_error = ""
                 details = (
-                    f"Профиль сохранён и повторно прочитан: {CALIBRATION_FILE}\n"
+                    f"Профиль сохранён и повторно прочитан: {active_path}\n"
                     f"Surge +/−: {gains['surge_forward']:.2f} / {gains['surge_reverse']:.2f}\n"
                     f"Sway ±: {gains['sway_symmetric']:.2f} • Heave ±: {gains['heave_symmetric']:.2f}\n"
                     f"RMSE: {metrics['rmse_mps']:.2f} м/с • {metrics['samples']} отсчётов\n"
@@ -1629,13 +1801,14 @@ class FlightVectorHUD:
                 self.last_calibration_error = str(exc)
                 # Roll back the on-disk profile if activation failed after writing the candidate.
                 try:
+                    rollback_path = self._active_calibration_path()
                     if previous_profile is not None:
                         save_json_atomic_verified(
-                            CALIBRATION_FILE, previous_profile,
+                            rollback_path, previous_profile,
                             validator=lambda value: VectorEstimator._valid_profile(value) is not None,
                         )
                     else:
-                        CALIBRATION_FILE.unlink(missing_ok=True)
+                        rollback_path.unlink(missing_ok=True)
                 except Exception as rollback_exc:
                     self.last_calibration_error += f"; ошибка отката файла: {rollback_exc}"
                 # Keep the previous working profile active when a new calibration fails.
@@ -1678,6 +1851,7 @@ class FlightVectorHUD:
             )
             return
 
+        self.calibration_context = dict(self.ship_context or {})
         self.worker.begin_calibration_capture(self.latest_sample)
         self.estimator.reset()
         self.last_calibration_error = ""
@@ -1704,13 +1878,13 @@ class FlightVectorHUD:
         self.worker.finish_calibration_capture()
         self.estimator.set_calibration(None)
         removed_paths = []
-        for path in (CALIBRATION_FILE, LEGACY_CALIBRATION_FILE):
-            try:
-                if path.exists():
-                    path.unlink()
-                    removed_paths.append(str(path))
-            except Exception as exc:
-                self.last_calibration_error = f"Не удалось удалить {path}: {exc}"
+        path = self._active_calibration_path()
+        try:
+            if path.exists():
+                path.unlink()
+                removed_paths.append(str(path))
+        except Exception as exc:
+            self.last_calibration_error = f"Не удалось удалить {path}: {exc}"
         self._set_lifecycle(calibration_state="MISSING", vector_state="BLOCKED_CALIBRATION",
                             detail="calibration deleted: " + (", ".join(removed_paths) or "no file found"))
         self.latest_vector = {"speed": self.latest_sample.speed if self.latest_sample else 0.0,
@@ -1741,9 +1915,9 @@ class FlightVectorHUD:
         self.drag_origin = None
         if self.click_through or not was_dragging:
             return
-        if event.y <= 42 and event.x >= 812:
+        if event.y <= 42 and event.x >= 1122:
             self.close()
-        elif event.y <= 42 and event.x >= 760:
+        elif event.y <= 42 and event.x >= 1062:
             self.open_settings()
 
     def _poll_queue(self):
@@ -1779,6 +1953,8 @@ class FlightVectorHUD:
                     self._set_lifecycle(vector_state="WAITING_TELEMETRY", detail=status)
         except queue.Empty:
             pass
+        if self.worker.ship_state:
+            self._activate_profile_for_ship(self.worker.ship_state)
         self._draw()
         self.root.after(30, self._poll_queue)
 
@@ -1821,92 +1997,222 @@ class FlightVectorHUD:
         self._draw_text(x + 12, y + h - 12, x_label, self.ACCENT2 if x_value is not None else self.WARN, 8, "w")
         self._draw_text(x + w - 12, y + h - 12, y_label, self.ACCENT2 if y_value is not None else self.WARN, 8, "e")
 
+    def _draw_axis_card(self, x, y, w, h, axis, name, positive, negative, value,
+                        scale, color, valid=True):
+        c = self.canvas
+        c.create_rectangle(x, y, x + w, y + h, fill="#0a1927", outline=self.PANEL_EDGE, width=1)
+        self._draw_text(x + 13, y + 13, f"{axis}  /  {name}", self.TEXT, 9, "w", "bold")
+        shown = f"{value:+.1f} m/s" if valid and value is not None else "— m/s"
+        self._draw_text(x + w - 13, y + 13, shown, color if valid else self.WARN, 12, "e", "bold")
+        left, right = x + 24, x + w - 24
+        mid = (left + right) / 2
+        bar_y = y + 43
+        c.create_line(left, bar_y, right, bar_y, fill="#243b4f", width=8, capstyle=tk.ROUND)
+        c.create_line(mid, bar_y - 9, mid, bar_y + 9, fill="#7790a4", width=1)
+        if valid and value is not None and scale > 0:
+            frac = max(-1.0, min(1.0, float(value) / scale))
+            end = mid + frac * ((right - left) / 2)
+            c.create_line(mid, bar_y, end, bar_y, fill=color, width=8, capstyle=tk.ROUND)
+            c.create_oval(end - 4, bar_y - 4, end + 4, bar_y + 4,
+                          fill=color, outline="#eafcff", width=1)
+        tag = positive if valid and (value or 0) >= 0 else negative
+        self._draw_text(x + 13, y + h - 10, negative, self.MUTED, 7, "w")
+        self._draw_text(x + w - 13, y + h - 10, positive, self.MUTED, 7, "e")
+        self._draw_text(mid, y + h - 10, tag if valid else "ОЖИДАНИЕ ВЕКТОРА",
+                        color if valid else self.WARN, 7, "center", "bold")
+
+    def _draw_vector_view(self, x, y, w, h, vector, valid):
+        c = self.canvas
+        c.create_rectangle(x, y, x + w, y + h, fill=self.PANEL, outline=self.PANEL_EDGE, width=1)
+        self._draw_text(x + 14, y + 16, "ВЕКТОР ДВИЖЕНИЯ", self.TEXT, 10, "w", "bold")
+        self._draw_text(x + w - 14, y + 16, "BODY FRAME  /  XYZ", self.MUTED, 7, "e")
+        cx, cy = x + w * 0.50, y + h * 0.58
+        radius = min(w * 0.29, h * 0.35)
+        # Isometric ship-axis basis: +X right/down, +Y up, +Z nose/forward.
+        basis = {
+            "X": (0.86, 0.34),
+            "Y": (0.00, -0.96),
+            "Z": (0.52, -0.58),
+        }
+        for label, (bx, by) in basis.items():
+            ex, ey = cx + bx * radius, cy + by * radius
+            c.create_line(cx, cy, ex, ey, fill="#38566c", width=2, arrow=tk.LAST,
+                          arrowshape=(6, 8, 3), dash=(3, 3))
+            lab = {"X": "+X RIGHT", "Y": "+Y UP", "Z": "+Z NOSE"}[label]
+            self._draw_text(ex + (8 if bx >= 0 else -8), ey - 8, lab,
+                            self.MUTED, 7, "w" if bx >= 0 else "e", "bold")
+        c.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill=self.MUTED, outline="")
+        if valid:
+            vx, vy, vz = vector
+            total = max(1e-6, math.sqrt(vx * vx + vy * vy + vz * vz))
+            # Project all three components into a compact isometric HUD view.
+            px = (basis["X"][0] * vx + basis["Y"][0] * vy + basis["Z"][0] * vz) / total * radius
+            py = (basis["X"][1] * vx + basis["Y"][1] * vy + basis["Z"][1] * vz) / total * radius
+            ex, ey = cx + px, cy + py
+            c.create_line(cx, cy, ex, ey, fill=self.ACCENT, width=4,
+                          arrow=tk.LAST, arrowshape=(13, 16, 7), capstyle=tk.ROUND)
+            c.create_oval(ex - 5, ey - 5, ex + 5, ey + 5, fill=self.ACCENT,
+                          outline="#eafff8", width=1)
+            azimuth = math.degrees(math.atan2(vx, vz))
+            elevation = math.degrees(math.asin(max(-1.0, min(1.0, vy / total))))
+            dir_text = f"АЗИМУТ {azimuth:+.0f}°   /   УГОЛ {elevation:+.0f}°"
+            self._draw_text(x + 14, y + h - 14, dir_text, self.ACCENT2, 8, "w", "bold")
+        else:
+            self._draw_text(cx, y + h - 16, "НАПРАВЛЕНИЕ НЕ ИНИЦИАЛИЗИРОВАНО",
+                            self.WARN, 8, "center", "bold")
+
+    def _ship_display_name(self, raw):
+        names = {
+            "lakonminer": "TYPE-11 PROSPECTOR",
+            "type9": "TYPE-9 HEAVY",
+            "type9_military": "TYPE-9 HEAVY",
+            "anaconda": "ANACONDA",
+            "krait_mkii": "KRAIT MK II",
+            "mandalay": "MANDALAY",
+            "federation_corvette": "FEDERAL CORVETTE",
+            "imperialcourier": "IMPERIAL COURIER",
+        }
+        return names.get(str(raw or "").lower(), str(raw or "SHIP DATA WAITING").upper())
+
+    def _draw_ship_panel(self, x, y, w, h, state):
+        c = self.canvas
+        c.create_rectangle(x, y, x + w, y + h, fill=self.PANEL, outline=self.PANEL_EDGE, width=1)
+        self._draw_text(x + 14, y + 16, "КОРАБЛЬ / ТТХ" + ("  •  DEMO" if self.demo else ""), self.TEXT, 10, "w", "bold")
+        if not state or not state.get("ship"):
+            self._draw_text(x + 14, y + 68, "ОЖИДАНИЕ JOURNAL LOADOUT", self.WARN, 9, "w", "bold")
+            self._draw_text(x + 14, y + 92, "Проверь папку Saved Games\\Frontier Developments\\Elite Dangerous", self.MUTED, 8, "w")
+            self._draw_text(x + 14, y + 118, "GAME SPEED и вектор продолжают работать без Journal/Status.", self.MUTED, 8, "w")
+            return
+        self._draw_text(x + 14, y + 44, self._ship_display_name(state.get("ship")), self.ACCENT2, 12, "w", "bold")
+        ship_name = state.get("ship_name") or "без имени"
+        ident = state.get("ship_ident") or "без ID"
+        self._draw_text(x + 14, y + 65, f"{ship_name}  •  {ident}  •  ShipID {state.get('ship_id') or '—'}",
+                        self.MUTED, 8, "w")
+
+        mass = state.get("current_mass_t")
+        unladen = state.get("unladen_mass_t")
+        fuel = state.get("fuel_main_t")
+        reserve = state.get("fuel_reservoir_t")
+        cargo = state.get("cargo_t")
+        mass_line = f"{mass:.1f} t" if mass is not None else "—"
+        self._draw_text(x + 14, y + 101, "ТЕКУЩАЯ МАССА", self.MUTED, 7, "w", "bold")
+        self._draw_text(x + w - 14, y + 101, mass_line, self.TEXT, 11, "e", "bold")
+        details = []
+        if unladen is not None: details.append(f"unladen {unladen:.1f} t")
+        if fuel is not None: details.append(f"fuel {fuel:.1f} t")
+        if reserve is not None: details.append(f"reserve {reserve:.2f} t")
+        if cargo is not None: details.append(f"cargo {cargo:.1f} t")
+        self._draw_text(x + 14, y + 120, "  |  ".join(details) if details else "Масса ожидает Status.json",
+                        self.MUTED, 7, "w")
+
+        engine = state.get("engine") or {}
+        engine_label = str(engine.get("blueprint") or "штатная конфигурация")
+        if engine.get("level") is not None:
+            engine_label += f" G{engine.get('level')}"
+        engine_line = engine_label
+        if engine.get("optimal_mass_t") is not None:
+            engine_line += f"  •  OPT {engine['optimal_mass_t']:.0f} t"
+        if engine.get("performance_pct") is not None:
+            engine_line += f"  •  PERF {engine['performance_pct']:.0f}%"
+        self._draw_text(x + 14, y + 151, "МАНЕВРОВЫЕ ДВИГАТЕЛИ", self.MUTED, 7, "w", "bold")
+        self._draw_text(x + 14, y + 168, engine_line[:58], self.ACCENT2, 8, "w")
+
+        eng = state.get("eng_pips")
+        pips_text = f"ENG {eng:.1f} / 4" if eng is not None else "ENG —"
+        heading = state.get("heading_deg")
+        heading_text = f"HEADING {heading:.0f}°" if heading is not None else "HEADING —"
+        self._draw_text(x + 14, y + 201, pips_text, self.TEXT, 9, "w", "bold")
+        self._draw_text(x + w - 14, y + 201, heading_text, self.MUTED, 8, "e")
+        if eng is not None:
+            start_x, bar_y, bar_w = x + 14, y + 222, w - 28
+            c.create_rectangle(start_x, bar_y, start_x + bar_w, bar_y + 8, fill="#1c3143", outline="")
+            c.create_rectangle(start_x, bar_y, start_x + bar_w * max(0.0, min(1.0, eng / 4.0)),
+                               bar_y + 8, fill=self.ACCENT, outline="")
+
+        profile = state.get("profile_key") or "без FID/ShipID"
+        fingerprint = (state.get("mobility_fingerprint") or "")[:12]
+        if self.estimator.calibrated:
+            profile_status = "CAL MATCH"
+            profile_color = self.ACCENT
+        else:
+            profile_status = "НУЖНА КАЛИБРОВКА"
+            profile_color = self.WARN
+        self._draw_text(x + 14, y + h - 18,
+                        f"PROFILE {profile}  /  FIT {fingerprint or '—'}  /  {profile_status}",
+                        profile_color, 7, "w", "bold")
+
     def _draw(self):
         if self._closed:
             return
         c = self.canvas
         c.delete("all")
-        c.create_rectangle(0, 0, 840, 385, fill=self.BG, outline=self.PANEL_EDGE, width=1)
-        c.create_rectangle(0, 0, 840, 42, fill="#0b1a2a", outline="")
-        self._draw_text(16, 13, "ED  /  FLIGHT VECTOR  •  v0.6.2", self.TEXT, 11, "w", "bold")
-        self._draw_text(16, 30, "LOCAL SHIP AXES  •  ESTIMATED VELOCITY", self.MUTED, 7, "w")
+        c.create_rectangle(0, 0, 1160, 402, fill=self.BG, outline=self.PANEL_EDGE, width=1)
+        c.create_rectangle(0, 0, 1160, 42, fill="#0b1a2a", outline="")
+        mode_tag = "  •  DEMO DATA" if self.demo else ""
+        self._draw_text(16, 13, f"ED  /  FLIGHT VECTOR  •  0.7.0{mode_tag}", self.TEXT, 11, "w", "bold")
+        self._draw_text(16, 30, "DIRECTION OF TRAVEL  •  LOCAL SHIP VELOCITY  •  READ-ONLY TELEMETRY",
+                        self.MUTED, 7, "w")
 
-        # Speed is a direct game telemetry value and must remain visible even when
-        # the reconstructed vector is not yet calibrated or aligned.
         speed = self.latest_sample.speed if self.latest_sample is not None else None
-        sway = self.latest_vector.get("sway", 0.0)
-        heave = self.latest_vector.get("heave", 0.0)
-        surge = self.latest_vector.get("surge", 0.0)
         vector_valid = bool(self.latest_vector.get("valid", False)) and not self.worker.calibration_active
-        rng = max(50.0, float(self.settings.get("display_range", 500.0)))
-
+        vector_speed = self.latest_vector.get("vector_speed") if vector_valid else None
         if self.worker.calibration_active:
             count, duration = self.worker.calibration_progress()
-            display_status = f"CAL RECORDING • {duration:.0f}s / {count}"
-        elif self.notice_text and (self.notice_until <= 0.0 or time.monotonic() < self.notice_until):
-            display_status = self.notice_text
+            display_status = f"CALIBRATING  {duration:.0f}s  /  {count} samples"
         elif self.latest_sample is None and not self.demo:
-            display_status = (self.status or "WAITING FOR GAME")[:38]
+            display_status = (self.status or "WAITING FOR GAME")[:40]
         elif self.calibration_state != "SAVED":
-            display_status = "CALIBRATION REQUIRED • CTRL+SHIFT+F12"
+            display_status = "SHIP CALIBRATION REQUIRED"
         elif not vector_valid:
-            display_status = "CAL SAVED • VECTOR ALIGNMENT REQUIRED"
+            display_status = "VECTOR NEEDS INITIAL ALIGNMENT  •  F10"
         else:
-            drift = self.latest_vector.get("drift_pct", 0.0)
-            fit_text = f"VECTOR ACTIVE • FIT {self.latest_vector.get('confidence', 0):.0f}% • Δ{drift:.1f}%"
-            display_status = fit_text
-        status_color = self.ACCENT if vector_valid else self.WARN
-        self._draw_text(600, 14, display_status[:38], status_color, 8, "e", "bold")
-        if speed is not None:
-            game_speed_text = f"GAME {speed:,.1f} m/s".replace(",", " ")
-        else:
-            state_lower = (self.status or "").lower()
-            if "ошибка" in state_lower or "read err" in state_lower or "error" in state_lower:
-                game_speed_text = "GAME READ ERROR"
-            else:
-                game_speed_text = "GAME WAITING"
-        vector_speed = self.latest_vector.get("vector_speed") if vector_valid else None
-        vector_speed_text = f"VECTOR {vector_speed:,.1f}".replace(",", " ") if vector_speed is not None else "VECTOR —"
-        self._draw_text(790, 29, f"{game_speed_text}  |  {vector_speed_text}", self.TEXT, 8, "e", "bold")
-        self._draw_text(824, 14, "×", self.MUTED, 13, "e", "bold")
-        self._draw_text(824, 30, "EXIT", self.MUTED, 6, "e")
+            display_status = f"VECTOR ACTIVE  •  FIT {self.latest_vector.get('confidence', 0):.0f}%"
+        self._draw_text(1044, 13, display_status[:42], self.ACCENT if vector_valid else self.WARN, 8, "e", "bold")
+        self._draw_text(1044, 30,
+                        (f"GAME {speed:.1f} m/s   |   VECTOR {vector_speed:.1f} m/s" if speed is not None and vector_speed is not None
+                         else (f"GAME {speed:.1f} m/s   |   VECTOR —" if speed is not None else "GAME WAITING   |   VECTOR —")),
+                        self.TEXT, 8, "e", "bold")
+        self._draw_text(1136, 14, "×", self.MUTED, 13, "center", "bold")
 
-        x0, y0, pw, ph, gap = 12, 52, 264, 250, 12
-        x_value = sway if vector_valid else None
-        y_value = surge if vector_valid else None
-        self._draw_panel(x0, y0, pw, ph, "TOP  /  XY", "SWAY", "SURGE",
-                         sway if vector_valid else 0.0, surge if vector_valid else 0.0,
-                         x_value, y_value, rng, f"±{rng:.0f}")
-        self._draw_panel(x0 + pw + gap, y0, pw, ph, "SIDE  /  XZ", "SURGE", "HEAVE",
-                         surge if vector_valid else 0.0, heave if vector_valid else 0.0,
-                         y_value, heave if vector_valid else None, rng, f"±{rng:.0f}")
-        self._draw_panel(x0 + 2 * (pw + gap), y0, pw, ph, "FRONT  /  YZ", "SWAY", "HEAVE",
-                         sway if vector_valid else 0.0, heave if vector_valid else 0.0,
-                         x_value, heave if vector_valid else None, rng, f"±{rng:.0f}")
+        left_x, body_y, body_h = 12, 52, 292
+        self._draw_vector_view(left_x, body_y, 306, body_h,
+                               (self.latest_vector.get("sway", 0.0),
+                                self.latest_vector.get("heave", 0.0),
+                                self.latest_vector.get("surge", 0.0)), vector_valid)
 
-        c.create_rectangle(12, 312, 828, 372, fill="#0b1a2a", outline=self.PANEL_EDGE, width=1)
-        if vector_valid:
-            self._draw_text(24, 327, f"SURGE  {surge:+.1f} m/s", self.ACCENT2, 9, "w", "bold")
-            self._draw_text(245, 327, f"SWAY  {sway:+.1f} m/s", self.ACCENT2, 9, "w", "bold")
-            self._draw_text(450, 327, f"HEAVE  {heave:+.1f} m/s", self.ACCENT2, 9, "w", "bold")
-        else:
-            self._draw_text(24, 327, "SURGE  —", self.WARN, 9, "w", "bold")
-            self._draw_text(245, 327, "SWAY  —", self.WARN, 9, "w", "bold")
-            self._draw_text(450, 327, "HEAVE  —", self.WARN, 9, "w", "bold")
-        self._update_calibration_controls()
-        mode = "CLICK-THROUGH: ON" if self.click_through else "CLICK-THROUGH: OFF"
-        self._draw_text(24, 354, "Ctrl+Shift+F7 Settings • +F9 Click • +F10 Align • +F12 Calibrate • +F8 Hide • +F11 Exit",
+        center_x, center_w = 330, 392
+        c.create_rectangle(center_x, body_y, center_x + center_w, body_y + body_h,
+                           fill="#0b1a2a", outline=self.PANEL_EDGE, width=1)
+        self._draw_text(center_x + 14, body_y + 16, "СКОРОСТЬ ПО ОСЯМ КОРАБЛЯ", self.TEXT, 10, "w", "bold")
+        self._draw_text(center_x + center_w - 14, body_y + 16, "m/s  •  SIGNED", self.MUTED, 7, "e")
+        max_axis = max(30.0, float(self.settings.get("display_range", 150.0)))
+        values = [self.latest_vector.get("sway"), self.latest_vector.get("heave"), self.latest_vector.get("surge")]
+        if vector_valid and any(v is not None for v in values):
+            max_axis = max(max_axis, max(abs(float(v or 0.0)) for v in values) * 1.08)
+        self._draw_axis_card(center_x + 10, body_y + 33, center_w - 20, 77,
+                             "X", "SWAY", "RIGHT  +", "LEFT  −", values[0], max_axis, self.ACCENT2, vector_valid)
+        self._draw_axis_card(center_x + 10, body_y + 117, center_w - 20, 77,
+                             "Y", "HEAVE", "UP  +", "DOWN  −", values[1], max_axis, "#b0a1ff", vector_valid)
+        self._draw_axis_card(center_x + 10, body_y + 201, center_w - 20, 77,
+                             "Z", "SURGE", "FORWARD  +", "REVERSE  −", values[2], max_axis, "#f6c56d", vector_valid)
+
+        self._draw_ship_panel(734, body_y, 414, body_h, self.ship_context)
+
+        c.create_rectangle(12, 353, 1148, 389, fill="#0b1a2a", outline=self.PANEL_EDGE, width=1)
+        self._draw_text(24, 365,
+                        "X = RIGHT/LEFT   •   Y = UP/DOWN   •   Z = FORWARD/REVERSE   •   ARROW = RESULTANT TRAVEL DIRECTION",
+                        self.MUTED, 8, "w", "bold")
+        self._draw_text(24, 380,
+                        "Ctrl+Shift+F7 Settings   +F9 Click-through   +F10 Align vector   +F12 Calibrate   +F8 Hide   +F11 Exit",
                         self.MUTED, 7, "w")
-        self._draw_text(816, 354, mode, self.ACCENT if self.click_through else self.WARN,
-                        8, "e", "bold")
-        self._draw_text(816, 388, "", self.MUTED, 8)
+        mode = "CLICK-THROUGH ON" if self.click_through else "CLICK-THROUGH OFF"
+        self._draw_text(1134, 377, mode, self.ACCENT if self.click_through else self.WARN, 8, "e", "bold")
 
-        # In non-click-through mode the header buttons become available.
         if not self.click_through:
-            c.create_rectangle(758, 5, 808, 37, fill="#13283b", outline="#31516b")
-            self._draw_text(783, 21, "SET", self.ACCENT2, 8, weight="bold")
-            c.create_rectangle(812, 5, 835, 37, fill="#13283b", outline="#31516b")
-            self._draw_text(823, 21, "×", self.TEXT, 12, weight="bold")
+            c.create_rectangle(1060, 5, 1114, 37, fill="#13283b", outline="#31516b")
+            self._draw_text(1087, 21, "SET", self.ACCENT2, 8, weight="bold")
+            c.create_rectangle(1120, 5, 1152, 37, fill="#13283b", outline="#31516b")
+            self._draw_text(1136, 21, "×", self.TEXT, 12, weight="bold")
 
     def open_settings(self):
         # Settings must be reachable even while the overlay is click-through.
@@ -1935,7 +2241,7 @@ class FlightVectorHUD:
         win = tk.Toplevel(self.root)
         self.settings_window = win
         win.title(f"Настройки ED Flight Vector HUD {APP_VERSION}")
-        win.geometry("560x650+160+100")
+        win.geometry("600x740+160+80")
         win.minsize(520, 600)
         win.resizable(True, True)
         win.attributes("-topmost", True)
@@ -1981,9 +2287,10 @@ class FlightVectorHUD:
                  font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
         tk.Label(
             win,
-            text=("0.6.2: GAME SPEED читается напрямую из игры; VECTOR SPEED рассчитывается отдельно. "
-                  "Для направления нужна калибровка и начальная привязка. HUD не использует заранее "
-                  "заданные характеристики корабля или ED OMD."),
+            text=("0.7.0: стрелка показывает фактический вектор движения относительно корпуса. "
+                  "X/Y/Z показывают скорости в м/с; ускорение используется только внутри расчёта "
+                  "и не выводится на HUD. При повороте корабля мировая инерция пересчитывается "
+                  "в новые локальные оси."),
             bg=self.BG, fg=self.MUTED, justify="left", wraplength=510,
             font=("Segoe UI", 9),
         ).pack(anchor="w", padx=18, pady=(0, 10))
@@ -1997,7 +2304,7 @@ class FlightVectorHUD:
                 f"Surge + {gains['surge_forward']:.2f} | Surge − {gains['surge_reverse']:.2f}\n"
                 f"Sway ± {gains['sway_symmetric']:.2f} | Heave ± {gains['heave_symmetric']:.2f}\n"
                 f"RMSE {metrics.get('rmse_mps', 0.0):.2f} м/с • {metrics.get('samples', 0)} измерений\n"
-                f"Файл: {CALIBRATION_FILE}\n"
+                f"Профиль: {self.current_profile_path or self._active_calibration_path()}\n"
                 f"Журнал состояний: {STATE_LOG_FILE}"
             )
             cal_color = self.ACCENT
@@ -2058,7 +2365,7 @@ class FlightVectorHUD:
                      highlightthickness=0, activebackground=self.ACCENT,
                      length=480).pack(fill="x")
 
-        add_slider("Диапазон проекций (м/с)", range_var, 100, 5000, 50)
+        add_slider("Диапазон шкал скорости (м/с)", range_var, 30, 2000, 10)
         add_slider("Прозрачность окна", alpha_var, 0.55, 1.0, 0.01)
 
         def import_xml():
@@ -2074,6 +2381,44 @@ class FlightVectorHUD:
                 messagebox.showinfo("Offsets загружены", "Цепочки Odyssey успешно импортированы.\nКалибровка вектора сброшена — выполните её заново.", parent=win)
             except Exception as exc:
                 messagebox.showerror("Ошибка XML", str(exc), parent=win)
+
+        def import_legacy_profile():
+            if not (CALIBRATION_FILE.exists() or LEGACY_CALIBRATION_FILE.exists()):
+                messagebox.showwarning("Общая калибровка не найдена", "Старый calibration.json не найден.", parent=win)
+                return
+            if not self.ship_context or not self.ship_context.get("profile_key"):
+                messagebox.showwarning("Корабль не распознан", "Сначала дождитесь чтения Journal Loadout с FID и ShipID.", parent=win)
+                return
+            if not messagebox.askyesno(
+                "Назначить старую калибровку этому кораблю?",
+                "Старая калибровка не содержит надёжной привязки к ShipID и комплектации. "
+                "Импортируй её только если уверен, что она была снята именно на этом корабле с текущими двигателями.",
+                parent=win,
+            ):
+                return
+            source = CALIBRATION_FILE if CALIBRATION_FILE.exists() else LEGACY_CALIBRATION_FILE
+            try:
+                legacy = json.loads(source.read_text(encoding="utf-8"))
+                if VectorEstimator._valid_profile(legacy) is None:
+                    raise ValueError("Старая калибровка повреждена или имеет неизвестный формат")
+                destination = self.profile_manager.save(self.ship_context, legacy)
+                saved = json.loads(destination.read_text(encoding="utf-8"))
+                if not self.estimator.set_calibration(saved):
+                    raise ValueError("Расчётный модуль не принял импортированный профиль")
+                self.current_profile_path = destination
+                self.calibration_source = str(destination)
+                self._set_lifecycle(calibration_state="SAVED", vector_state="NEEDS_ALIGNMENT",
+                                    detail="legacy profile manually assigned to current ship")
+                self.last_calibration_error = ""
+                messagebox.showinfo("Профиль импортирован", f"Сохранён профиль текущего корабля:\n{destination}\n\nНажми Ctrl+Shift+F10, когда нос совпадает с направлением дрейфа.", parent=win)
+                self._draw()
+                close_settings()
+            except Exception as exc:
+                messagebox.showerror("Ошибка импорта", str(exc), parent=win)
+
+        tk.Button(win, text="Импортировать старую калибровку в профиль корабля…", command=import_legacy_profile,
+                  bg="#4a3b22", fg=self.TEXT, activebackground="#6b5230",
+                  activeforeground=self.TEXT, relief="flat", padx=10, pady=7).pack(anchor="w", padx=18, pady=(4, 2))
 
         tk.Button(win, text="Импортировать свежий XML offsets…", command=import_xml,
                   bg="#17334a", fg=self.TEXT, activebackground="#244b68",
