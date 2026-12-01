@@ -1,0 +1,24 @@
+ED Flight Vector HUD 0.7.6 — test report
+
+Automated tests: 38/38 PASS
+- Existing alignment freshness/worker/speed guards
+- Existing live-loop recovery, telemetry, ship-state and vector-estimator tests
+- Single-instance named mutex and PyInstaller one-file startup regression
+- Taskbar style: WS_EX_APPWINDOW applied, WS_EX_TOOLWINDOW removed
+- Border/caption/system menu/minimize/maximize styles stripped for a borderless window
+- Existing layered, topmost and click-through extended styles preserved
+- Stable Windows AppUserModelID applied
+- Ctrl+Shift+F8 minimizes/restores via iconify/deiconify rather than withdrawing the window
+
+Python syntax compilation: PASS
+Tk GUI smoke test under Xvfb: PASS
+- Runtime: 1.41 s
+- Synthetic telemetry samples: 43
+- UI rate: 29.9 Hz
+- Worker stopped cleanly on close
+
+Important limitation:
+The automated tests use fake Win32 APIs and the GUI smoke test uses Linux Xvfb.
+They do not run Windows Explorer or a built Windows EXE. The actual taskbar button,
+app icon, click-to-restore behavior and click-through/topmost interaction must be
+confirmed on Windows 10/11 after building the EXE.

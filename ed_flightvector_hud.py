@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.5-SINGLE-INSTANCE-FIX"
+APP_VERSION = "0.7.6-TASKBAR-INTEGRATION"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -49,6 +49,8 @@ LOG_DIR = USER_DATA_DIR / "Logs"
 STATE_LOG_FILE = LOG_DIR / "state_transitions.jsonl"
 DEBUG_FILE = APP_DIR / "telemetry_debug.txt"
 UI_DEBUG_FILE = APP_DIR / "ui_loop_debug.txt"
+TASKBAR_ICON_FILE = RESOURCE_DIR / "ed_flightvector_hud.ico"
+WINDOWS_APP_USER_MODEL_ID = "EDFlightVectorHUD.Desktop"
 
 # The UI marks telemetry stale after 250 ms. Manual alignment uses a slightly
 # wider window to tolerate one delayed frame, but never accepts old samples.
@@ -105,6 +107,82 @@ def release_single_instance_mutex(keeper):
         kernel32.CloseHandle(handle)
     except Exception:
         pass
+
+
+def set_windows_app_user_model_id(shell32=None):
+    """Give Windows Explorer a stable taskbar grouping identity for this app."""
+    if shell32 is None:
+        if os.name != "nt":
+            return False
+        shell32 = ctypes.windll.shell32
+    try:
+        setter = shell32.SetCurrentProcessExplicitAppUserModelID
+        try:
+            setter.argtypes = [ctypes.c_wchar_p]
+            setter.restype = ctypes.c_long
+        except (AttributeError, TypeError):
+            pass
+        return int(setter(WINDOWS_APP_USER_MODEL_ID)) == 0
+    except Exception:
+        return False
+
+
+def apply_windows_taskbar_style(hwnd, user32=None):
+    """Keep the HUD borderless while making it a normal taskbar application window.
+
+    Tk's overrideredirect/tool-window combination removes an overlay from the
+    Windows taskbar. We instead keep the window manager enabled, strip only the
+    caption/frame buttons, and explicitly apply WS_EX_APPWINDOW.
+    `user32` is injectable for deterministic unit tests off Windows.
+    """
+    if user32 is None:
+        if os.name != "nt":
+            return False
+        user32 = ctypes.windll.user32
+
+    GWL_STYLE = -16
+    GWL_EXSTYLE = -20
+    WS_CAPTION = 0x00C00000
+    WS_THICKFRAME = 0x00040000
+    WS_SYSMENU = 0x00080000
+    WS_MINIMIZEBOX = 0x00020000
+    WS_MAXIMIZEBOX = 0x00010000
+    WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_APPWINDOW = 0x00040000
+    WS_EX_LAYERED = 0x00080000
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_NOZORDER = 0x0004
+    SWP_NOACTIVATE = 0x0010
+    SWP_FRAMECHANGED = 0x0020
+
+    try:
+        get_long = user32.GetWindowLongPtrW
+        set_long = user32.SetWindowLongPtrW
+        try:
+            get_long.restype = ctypes.c_ssize_t
+            get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            set_long.restype = ctypes.c_ssize_t
+            set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+        except (AttributeError, TypeError):
+            pass
+
+        style = int(get_long(hwnd, GWL_STYLE))
+        style &= ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+        set_long(hwnd, GWL_STYLE, style)
+
+        ex_style = int(get_long(hwnd, GWL_EXSTYLE))
+        ex_style &= ~WS_EX_TOOLWINDOW
+        ex_style |= WS_EX_APPWINDOW | WS_EX_LAYERED
+        set_long(hwnd, GWL_EXSTYLE, ex_style)
+
+        user32.SetWindowPos(
+            hwnd, None, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        return True
+    except Exception:
+        return False
 
 
 def write_debug_report(lines: list[str]):
@@ -1618,13 +1696,31 @@ class FlightVectorHUD:
         self.worker = TelemetryWorker(self.offsets, self.settings["poll_hz"], demo=demo,
                                       state_reader=self.ship_state_reader)
 
+        if os.name == "nt":
+            # Set the shell grouping identity before Tk creates the top-level HWND.
+            set_windows_app_user_model_id()
         self.root = tk.Tk()
         self.root.title(APP_NAME)
         self.root.geometry("800x310+52+64")
         self.root.resizable(False, False)
-        self.root.overrideredirect(True)
+        # Keep a managed top-level window so Windows can place it in the taskbar.
+        # The Win32 style helper below removes the visible caption/frame instead.
+        self.root.overrideredirect(False)
         self.root.attributes("-topmost", True)
         self.root.configure(bg=self.BG)
+        try:
+            if TASKBAR_ICON_FILE.exists():
+                self.root.iconbitmap(default=str(TASKBAR_ICON_FILE))
+        except tk.TclError:
+            pass
+        if os.name == "nt":
+            try:
+                self.root.update_idletasks()
+                self.taskbar_style_applied = apply_windows_taskbar_style(self.root.winfo_id())
+            except Exception:
+                self.taskbar_style_applied = False
+        else:
+            self.taskbar_style_applied = False
         try:
             self.root.attributes("-alpha", float(self.settings["alpha"]))
         except tk.TclError:
@@ -1742,6 +1838,7 @@ class FlightVectorHUD:
             WS_EX_TRANSPARENT = 0x00000020
             WS_EX_LAYERED = 0x00080000
             WS_EX_TOOLWINDOW = 0x00000080
+            WS_EX_APPWINDOW = 0x00040000
             user32 = ctypes.windll.user32
             get_long = user32.GetWindowLongPtrW
             set_long = user32.SetWindowLongPtrW
@@ -1750,7 +1847,9 @@ class FlightVectorHUD:
             set_long.restype = ctypes.c_ssize_t
             set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
             ex = get_long(hwnd, GWL_EXSTYLE)
-            ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW
+            # Never set WS_EX_TOOLWINDOW here: it hides the HUD from the taskbar.
+            ex &= ~WS_EX_TOOLWINDOW
+            ex |= WS_EX_LAYERED | WS_EX_APPWINDOW
             if self.click_through:
                 ex |= WS_EX_TRANSPARENT
             else:
@@ -1774,12 +1873,17 @@ class FlightVectorHUD:
         self._draw()
 
     def toggle_visible(self):
+        """Minimize/restore through the taskbar instead of withdrawing the HWND."""
         try:
-            if self.root.state() == "withdrawn":
+            if self.root.state() in ("iconic", "withdrawn"):
                 self.root.deiconify()
                 self.root.attributes("-topmost", True)
+                try:
+                    self.root.lift()
+                except tk.TclError:
+                    pass
             else:
-                self.root.withdraw()
+                self.root.iconify()
         except tk.TclError:
             pass
 
