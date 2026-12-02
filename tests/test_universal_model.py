@@ -126,7 +126,7 @@ class UniversalVectorModelTests(unittest.TestCase):
             "gains_mps2_per_raw": TRUE_GAINS,
         }
         estimator = hud.VectorEstimator(profile)
-        estimator.align_to_ship(hud.TelemetrySample(10.0, 0, 0, 0, 0, 0, 0, 0.0))
+        estimator.align_to_ship(hud.TelemetrySample(10.0, 0, 0, 0, 0, 0, 0, 0.0), allow_moving=True)
         output = None
         # A gradual 90-degree yaw with no acceleration: world velocity remains fixed,
         # while its local ship-axis projection moves from Surge to Sway.
@@ -173,7 +173,7 @@ class UniversalVectorModelTests(unittest.TestCase):
         profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
         estimator = hud.VectorEstimator(profile)
         sample = hud.TelemetrySample(50.0, 0, 0, 0, 0, 0, 0, 0.0)
-        estimator.align_to_ship(sample)
+        estimator.align_to_ship(sample, allow_moving=True)
         output = estimator.update(sample)
         self.assertTrue(output["valid"])
         self.assertAlmostEqual(output["speed"], 50.0, places=6)
@@ -183,7 +183,7 @@ class UniversalVectorModelTests(unittest.TestCase):
         profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
         estimator = hud.VectorEstimator(profile)
         first = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 0, 0.0)
-        estimator.align_to_ship(first)
+        estimator.align_to_ship(first, allow_moving=True)
         turned = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, math.pi, 0.05)
         output = estimator.update(turned)
         self.assertTrue(output["valid"])
@@ -300,7 +300,7 @@ class UniversalVectorModelTests(unittest.TestCase):
     def test_telemetry_gap_invalidates_direction_until_realigned(self):
         profile = {"schema_version": 2, "gains_mps2_per_raw": TRUE_GAINS}
         estimator = hud.VectorEstimator(profile)
-        estimator.align_to_ship(hud.TelemetrySample(10.0, 0, 0, 0, 0, 0, 0, 0.0))
+        estimator.align_to_ship(hud.TelemetrySample(10.0, 0, 0, 0, 0, 0, 0, 0.0), allow_moving=True)
         output = estimator.update(hud.TelemetrySample(10.0, 0, 0, 0, 0, 0, 0, 0.5))
         self.assertFalse(output["valid"])
         self.assertIsNone(estimator.v_world)

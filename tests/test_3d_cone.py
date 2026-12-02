@@ -171,7 +171,7 @@ class VelocityConeGeometryTests(unittest.TestCase):
     def test_diagnostics_store_cone_axis_and_view_mode(self):
         estimator = hud.VectorEstimator(PROFILE)
         sample = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 0.0, 1.0)
-        estimator.align_to_ship(sample)
+        estimator.align_to_ship(sample, allow_moving=True)
         estimator.update(hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, math.pi, 1.05))
         diag = estimator.last_diagnostics
         self.assertEqual(diag["cone_view_mode"], "APEX")
@@ -182,7 +182,7 @@ class VelocityConeGeometryTests(unittest.TestCase):
             logger = hud.VectorDiagnosticsCsvLogger(temp_dir)
             estimator = hud.VectorEstimator(PROFILE)
             first = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 0.0, 1.0)
-            estimator.align_to_ship(first)
+            estimator.align_to_ship(first, allow_moving=True)
             sample = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, math.pi, 1.05)
             result = estimator.update(sample)
             logger.write("SAMPLE", sample, result, estimator.last_diagnostics, estimator)

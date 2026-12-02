@@ -1,6 +1,6 @@
 ED Flight Vector HUD
-Version: 0.7.10-3D-CONE-VOLUME-FIX
+Version: 0.7.11-INERTIAL-VELOCITY-LOCK
 Build target: Windows 10/11 x64
 Telemetry source: read-only EliteDangerous64.exe process memory + local Journal/Status files
 
-0.7.10 renders a translucent cone base, three tapered cross-section rings, longitudinal generators, and a projected apex in every direction. Fixes 0.7.9 where positive-Z vectors were drawn as a flat filled circle.
+0.7.11 locks the 3D cone input to an explicitly named body-frame velocity estimate. Calibrated Sway/Heave/Surge acceleration is integrated into a world-space inertial velocity; scalar Speed corrects magnitude only; Pitch/Roll/Yaw transform the result into ship-body X/Y/Z. F10 no longer seeds a moving ship's direction from the nose: it preserves an active vector or initializes tracking only at near-zero speed.

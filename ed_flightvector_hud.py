@@ -2,9 +2,11 @@
 # -*- coding: utf-8 -*-
 """ED Flight Vector HUD — read-only telemetry overlay for Elite Dangerous.
 
-The speed value is read as a magnitude. The direction is estimated by integrating
-ship-axis acceleration and constraining the result to the measured speed magnitude.
-This is an estimate, not an official velocity vector from Frontier.
+The cone displays an estimated inertial velocity vector in ship-body coordinates.
+The scalar game Speed supplies magnitude only; calibrated acceleration changes the
+world-space velocity state. Acceleration is never passed directly to the cone.
+This is a reconstruction from community memory telemetry, not an official
+three-axis velocity vector supplied by Frontier.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.10-3D-CONE-VOLUME-FIX"
+APP_VERSION = "0.7.11-INERTIAL-VELOCITY-LOCK"
 ROTATION_MODEL_ID = "R_yaw_Y @ R_pitch_X @ R_roll_Z; body_to_world"
 BODY_FRAME_CONVENTION = "X=right;Y=up;Z=forward"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
@@ -781,6 +783,30 @@ def _norm3(v):
     return math.sqrt(sum(x * x for x in v))
 
 
+def velocity_cone_input(vector_result):
+    """Return only a validated body-frame VELOCITY vector for cone rendering.
+
+    Deliberately do not fall back to legacy component fields or acceleration
+    values. If an estimator result does not explicitly carry velocity_body_mps,
+    the cone must remain unavailable rather than display an acceleration vector.
+    """
+    if not isinstance(vector_result, dict) or not vector_result.get("valid", False):
+        return None
+    vector = vector_result.get("velocity_body_mps")
+    if not isinstance(vector, (list, tuple)) or len(vector) != 3:
+        return None
+    try:
+        values = tuple(float(value) for value in vector)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(value) for value in values):
+        return None
+    # At (near) zero speed there is no meaningful travel direction to render.
+    if math.sqrt(sum(value * value for value in values)) < 0.5:
+        return None
+    return values
+
+
 def _dot3(a, b):
     return sum(float(a[i]) * float(b[i]) for i in range(3))
 
@@ -1255,8 +1281,11 @@ class VectorEstimator:
         self.alignment_speed = None
 
     def _record_diagnostics(self, sample, *, previous_sample=None, dt=None, body_acceleration=None,
-                            world_acceleration=None, world_velocity_pre_constraint=None,
-                            predicted_speed=None, speed_scale=None, state=None):
+                            world_acceleration=None, world_velocity_before_update=None,
+                            world_velocity_pre_constraint=None, predicted_speed=None, speed_scale=None,
+                            measured_speed_delta_mps=None, acceleration_parallel_mps2=None,
+                            acceleration_transverse_mps2=None, velocity_direction_delta_deg=None,
+                            state=None):
         """Capture every intermediate needed to audit world-to-body velocity math.
 
         Euler angle rates are finite differences of the orientation channels. They
@@ -1316,6 +1345,15 @@ class VectorEstimator:
             "speed_magnitude_error_mps": (
                 abs(_norm3(local_velocity) - sample.speed) if local_velocity is not None else None
             ),
+            "velocity_vector_kind": "INERTIAL_VELOCITY_ESTIMATE",
+            "cone_input_kind": "BODY_FRAME_VELOCITY_ONLY",
+            "world_velocity_before_update": (
+                list(world_velocity_before_update) if world_velocity_before_update is not None else None
+            ),
+            "measured_speed_delta_mps": measured_speed_delta_mps,
+            "acceleration_parallel_to_velocity_mps2": acceleration_parallel_mps2,
+            "acceleration_transverse_to_velocity_mps2": acceleration_transverse_mps2,
+            "velocity_direction_delta_deg": velocity_direction_delta_deg,
             "alignment_count": self.alignment_count,
             "alignment_timestamp": self.alignment_timestamp,
             "alignment_speed_mps": self.alignment_speed,
@@ -1325,18 +1363,27 @@ class VectorEstimator:
             "speed_fit_error_pct_pre_constraint": self.drift_pct,
         }
 
-    def align_to_ship(self, sample: TelemetrySample | None):
-        """Set the current nose direction as the initial world-velocity direction."""
+    def align_to_ship(self, sample: TelemetrySample | None, *, allow_moving=False):
+        """Seed velocity tracking at rest; moving alignment is explicit and opt-in.
+
+        The ordinary HUD hotkey must never infer velocity direction from the nose
+        while Speed is non-zero. A scalar Speed value has no direction. The
+        allow_moving=True path exists only for controlled demos/tests where the
+        caller explicitly guarantees that nose and travel direction coincide.
+        """
         if not self.calibrated or sample is None:
             self.reset()
             return False
+        if sample.speed > 0.5 and not allow_moving:
+            self.direction_state = "НА СКОРОСТИ НАПРАВЛЕНИЕ НЕИЗВЕСТНО • НУЖЕН СТАРТ ИЗ ПОКОЯ"
+            return False
         if sample.speed <= 0.5:
             self.v_world = [0.0, 0.0, 0.0]
-            self.direction_state = "НУЛЕВАЯ СКОРОСТЬ • ВЕКТОР ИНИЦИАЛИЗИРОВАН"
+            self.direction_state = "НУЛЕВАЯ СКОРОСТЬ • ОТСЛЕЖИВАНИЕ ИЗ ПОКОЯ"
         else:
             matrix = rotation_matrix(sample.yaw, sample.pitch, sample.roll, self.angles_degrees)
             self.v_world = mat_vec(matrix, [0.0, 0.0, sample.speed])
-            self.direction_state = "ОСЬ НОСА ПРИНЯТА ЗА НАПРАВЛЕНИЕ ПОЛЁТА"
+            self.direction_state = "НАЧАЛЬНЫЙ ВЕКТОР ПРИНЯТ ПО ОСИ НОСА (ЯВНОЕ ДОПУЩЕНИЕ)"
         self.last_time = sample.timestamp
         self.last_speed = sample.speed
         self.last_sample = sample
@@ -1348,13 +1395,23 @@ class VectorEstimator:
         return True
 
     def update(self, sample: TelemetrySample):
-        """Integrate calibrated body acceleration in world space, then project to ship axes."""
+        """Estimate inertial velocity, then express it in the current ship-body frame.
+
+        Acceleration is integrated as a derivative of world velocity. The scalar
+        Speed channel corrects magnitude only; it cannot set direction. The cone
+        receives only velocity_body_mps, never acceleration_body_mps2.
+        """
         speed = max(0.0, float(sample.speed))
         previous_sample = self.last_sample
         dt = None
         body_acceleration = None
         world_acceleration = None
+        world_velocity_before_update = list(self.v_world) if self.v_world is not None else None
         world_velocity_pre_constraint = list(self.v_world) if self.v_world is not None else None
+        measured_speed_delta_mps = speed - self.last_speed if self.v_world is not None else None
+        acceleration_parallel_mps2 = None
+        acceleration_transverse_mps2 = None
+        velocity_direction_delta_deg = None
         predicted_speed = None
         speed_scale = None
 
@@ -1364,6 +1421,8 @@ class VectorEstimator:
             self._record_diagnostics(sample, previous_sample=previous_sample, state="КАЛИБРОВКА НЕ ВЫПОЛНЕНА")
             return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                     "valid": False, "confidence": 0.0, "drift_pct": 0.0,
+                    "velocity_body_mps": None, "velocity_world_mps": None,
+                    "acceleration_body_mps2": None,
                     "state": "КАЛИБРОВКА НЕ ВЫПОЛНЕНА • CTRL+SHIFT+F12"}
 
         if self.v_world is None:
@@ -1377,7 +1436,9 @@ class VectorEstimator:
                 self._record_diagnostics(sample, previous_sample=previous_sample, state="ВЕКТОР НЕ ИНИЦИАЛИЗИРОВАН")
                 return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": 0.0,
-                        "state": "ВЕКТОР НЕ ИНИЦИАЛИЗИРОВАН • ВЫРОВНЯЙ НОС И НАЖМИ F10"}
+                        "velocity_body_mps": None, "velocity_world_mps": None,
+                        "acceleration_body_mps2": None,
+                        "state": "ВЕКТОР НЕ ИНИЦИАЛИЗИРОВАН • НУЖЕН СТАРТ ИЗ ПОКОЯ"}
 
         now = float(sample.timestamp)
         dt = now - (self.last_time if self.last_time is not None else now)
@@ -1390,6 +1451,8 @@ class VectorEstimator:
             self._record_diagnostics(sample, previous_sample=previous_sample, dt=dt, state=self.direction_state)
             return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                     "valid": False, "confidence": 0.0, "drift_pct": 0.0,
+                    "velocity_body_mps": None, "velocity_world_mps": None,
+                    "acceleration_body_mps2": None,
                     "state": self.direction_state}
 
         if dt > 0.30:
@@ -1401,10 +1464,12 @@ class VectorEstimator:
                 self.last_time = now
                 self.last_sample = sample
                 self.last_speed = speed
-                self.direction_state = "РАЗРЫВ ТЕЛЕМЕТРИИ • ВЫРОВНЯЙ НОС И НАЖМИ F10"
+                self.direction_state = "РАЗРЫВ ТЕЛЕМЕТРИИ • НУЖЕН НОВЫЙ СТАРТ ИЗ ПОКОЯ"
                 self._record_diagnostics(sample, previous_sample=previous_sample, dt=dt, state=self.direction_state)
                 return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": 0.0,
+                        "velocity_body_mps": None, "velocity_world_mps": None,
+                        "acceleration_body_mps2": None,
                         "state": self.direction_state}
         elif dt > 0.0:
             gains = self.calibration["gains_mps2_per_raw"]
@@ -1415,8 +1480,23 @@ class VectorEstimator:
                 world_acceleration = _trapezoid_world_acceleration(
                     previous_sample, sample, gains, self.angles_degrees
                 )
+            # Integrate acceleration into the existing inertial velocity state.
+            # This is the only path by which acceleration can change direction.
+            # It is never supplied directly to the visual cone.
             for axis in range(3):
                 self.v_world[axis] += world_acceleration[axis] * dt
+
+            previous_unit = _unit3(world_velocity_before_update) if world_velocity_before_update else None
+            if previous_unit is not None:
+                acceleration_parallel_mps2 = _dot3(world_acceleration, previous_unit)
+                transverse = [world_acceleration[i] - acceleration_parallel_mps2 * previous_unit[i]
+                              for i in range(3)]
+                acceleration_transverse_mps2 = _norm3(transverse)
+            before_unit = previous_unit
+            after_unit = _unit3(self.v_world)
+            if before_unit is not None and after_unit is not None:
+                cosine = max(-1.0, min(1.0, _dot3(before_unit, after_unit)))
+                velocity_direction_delta_deg = math.degrees(math.acos(cosine))
 
         world_velocity_pre_constraint = list(self.v_world)
         predicted_speed = _norm3(world_velocity_pre_constraint)
@@ -1435,15 +1515,23 @@ class VectorEstimator:
                 self.last_time = now
                 self.last_sample = sample
                 self.last_speed = speed
-                self.direction_state = "НАПРАВЛЕНИЕ НЕ ОПРЕДЕЛЕНО • ВЫРОВНЯЙ НОС И НАЖМИ F10"
+                self.direction_state = "НАПРАВЛЕНИЕ НЕ ОПРЕДЕЛЕНО • НУЖЕН СТАРТ ИЗ ПОКОЯ"
                 self._record_diagnostics(
                     sample, previous_sample=previous_sample, dt=dt, body_acceleration=body_acceleration,
                     world_acceleration=world_acceleration,
+                    world_velocity_before_update=world_velocity_before_update,
                     world_velocity_pre_constraint=world_velocity_pre_constraint,
-                    predicted_speed=predicted_speed, speed_scale=None, state=self.direction_state,
+                    predicted_speed=predicted_speed, speed_scale=None,
+                    measured_speed_delta_mps=measured_speed_delta_mps,
+                    acceleration_parallel_mps2=acceleration_parallel_mps2,
+                    acceleration_transverse_mps2=acceleration_transverse_mps2,
+                    velocity_direction_delta_deg=velocity_direction_delta_deg,
+                    state=self.direction_state,
                 )
                 return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": self.drift_pct,
+                        "velocity_body_mps": None, "velocity_world_mps": None,
+                        "acceleration_body_mps2": list(body_acceleration) if body_acceleration is not None else None,
                         "state": self.direction_state}
 
         self.last_time = now
@@ -1459,16 +1547,26 @@ class VectorEstimator:
         self._record_diagnostics(
             sample, previous_sample=previous_sample, dt=dt, body_acceleration=body_acceleration,
             world_acceleration=world_acceleration,
+            world_velocity_before_update=world_velocity_before_update,
             world_velocity_pre_constraint=world_velocity_pre_constraint,
             predicted_speed=predicted_speed, speed_scale=speed_scale,
+            measured_speed_delta_mps=measured_speed_delta_mps,
+            acceleration_parallel_mps2=acceleration_parallel_mps2,
+            acceleration_transverse_mps2=acceleration_transverse_mps2,
+            velocity_direction_delta_deg=velocity_direction_delta_deg,
             state=self.direction_state,
         )
         return {
             "speed": speed,
             "vector_speed": _norm3(local_velocity),
+            # Legacy component keys are retained for existing logs/settings,
+            # but the renderer exclusively consumes velocity_body_mps.
             "sway": local_velocity[0],
             "heave": local_velocity[1],
             "surge": local_velocity[2],
+            "velocity_body_mps": list(local_velocity),
+            "velocity_world_mps": list(self.v_world),
+            "acceleration_body_mps2": list(body_acceleration) if body_acceleration is not None else None,
             "valid": True,
             "confidence": self.confidence,
             "speed_fit_pct": self.confidence,
@@ -1589,6 +1687,10 @@ class VectorDiagnosticsCsvLogger:
         *VECTOR_FIELDS,
         "predicted_speed_pre_constraint_mps", "speed_constraint_scale",
         "body_velocity_speed_mps", "cone_view_mode", "speed_magnitude_error_mps",
+        "velocity_vector_kind", "cone_input_kind",
+        "before_world_vx_mps", "before_world_vy_mps", "before_world_vz_mps",
+        "measured_speed_delta_mps", "acceleration_parallel_to_velocity_mps2",
+        "acceleration_transverse_to_velocity_mps2", "velocity_direction_delta_deg",
         "speed_fit_error_pct_pre_constraint", "speed_fit_pct",
         "alignment_count", "alignment_timestamp", "alignment_speed_mps",
         "estimator_valid", "estimator_state", "cal_surge_forward", "cal_surge_reverse",
@@ -1656,6 +1758,12 @@ class VectorDiagnosticsCsvLogger:
             "body_velocity_speed_mps": diag.get("body_velocity_speed", ""),
             "cone_view_mode": diag.get("cone_view_mode", ""),
             "speed_magnitude_error_mps": diag.get("speed_magnitude_error_mps", ""),
+            "velocity_vector_kind": diag.get("velocity_vector_kind", ""),
+            "cone_input_kind": diag.get("cone_input_kind", ""),
+            "measured_speed_delta_mps": diag.get("measured_speed_delta_mps", ""),
+            "acceleration_parallel_to_velocity_mps2": diag.get("acceleration_parallel_to_velocity_mps2", ""),
+            "acceleration_transverse_to_velocity_mps2": diag.get("acceleration_transverse_to_velocity_mps2", ""),
+            "velocity_direction_delta_deg": diag.get("velocity_direction_delta_deg", ""),
             "speed_fit_error_pct_pre_constraint": diag.get("speed_fit_error_pct_pre_constraint", ""),
             "speed_fit_pct": result.get("speed_fit_pct", diag.get("speed_fit_pct", "")),
             "alignment_count": diag.get("alignment_count", ""),
@@ -1675,6 +1783,8 @@ class VectorDiagnosticsCsvLogger:
                          diag.get("body_acceleration"))
         self._put_vector(row, ("world_accel_x_mps2", "world_accel_y_mps2", "world_accel_z_mps2"),
                          diag.get("world_acceleration"))
+        self._put_vector(row, ("before_world_vx_mps", "before_world_vy_mps", "before_world_vz_mps"),
+                         diag.get("world_velocity_before_update"))
         self._put_vector(row, ("world_vx_pre_constraint_mps", "world_vy_pre_constraint_mps", "world_vz_pre_constraint_mps"),
                          diag.get("world_velocity_pre_constraint"))
         self._put_vector(row, ("world_vx_mps", "world_vy_mps", "world_vz_mps"),
@@ -2362,7 +2472,11 @@ class FlightVectorHUD:
             pass
 
     def reset_vector(self):
-        """F10: align the estimator only to a fresh, live, non-zero-speed sample."""
+        """F10: preserve an active velocity estimate; initialize only at rest.
+
+        Re-seeding a moving ship from its nose would replace velocity direction
+        with body-forward direction and destroy the measured inertial drift.
+        """
         now = time.monotonic()
         sample = self.latest_sample
         worker_alive = bool(getattr(self.worker, "is_alive", lambda: False)())
@@ -2423,11 +2537,35 @@ class FlightVectorHUD:
                 "ПРИВЯЗКА НЕ ВЫПОЛНЕНА",
                 f"Последнее измерение старше {ALIGNMENT_SAMPLE_MAX_AGE_S:.2f} с. Дождись свежего LIVE-образца и повтори привязку.",
             )
-        if sample_speed is None or sample_speed <= 0.5:
+        # If tracking already exists, F10 must not overwrite inertial velocity
+        # with +Z along the current nose. That old behavior made the cone appear
+        # to follow thrust/nose direction whenever the user pressed F10 in flight.
+        if self.estimator.v_world is not None:
+            self.last_alignment_status = "PRESERVED"
+            self.last_alignment_time = now
+            self.last_alignment_sample_age = sample_age
+            self.last_alignment_speed = sample_speed
+            self.last_alignment_detail = "active inertial velocity estimate preserved; no moving re-alignment"
+            self.status = "ВЕКТОР СКОРОСТИ СОХРАНЁН • ПЕРЕПРИВЯЗКА НА ХОДУ ЗАПРЕЩЕНА"
+            self.state_log.write(
+                "MANUAL_ALIGNMENT_PRESERVED", calibration_state=self.calibration_state,
+                vector_state=self.vector_state,
+                detail=(f"F10 ignored to preserve inertial velocity; speed_mps={sample_speed:.4f}; "
+                        f"pid={source_pid}; sample_age_s={sample_age:.4f}"),
+            )
+            self._show_toast(
+                "ВЕКТОР СКОРОСТИ СОХРАНЁН",
+                "Оценка скорости уже ведётся. F10 не будет заменять фактический вектор направлением носа. Для нового старта остановись почти до 0 м/с — HUD начнёт отслеживание из покоя автоматически.",
+                self.ACCENT2,
+            )
+            self._draw()
+            return True
+
+        if sample_speed is None or sample_speed > 0.5:
             return reject(
-                "СКОРОСТЬ СЛИШКОМ МАЛА ДЛЯ ПРИВЯЗКИ",
-                "НУЖНО НАБРАТЬ СКОРОСТЬ",
-                "Разгони корабль хотя бы выше 0,5 м/с и выровняй нос по направлению фактического дрейфа. При нулевой скорости направление определить нельзя.",
+                "НАПРАВЛЕНИЕ СКОРОСТИ НЕИЗВЕСТНО • НАЧАТЬ ИЗ ПОКОЯ",
+                "НУЖНО НАЧАТЬ ИЗ ПОКОЯ",
+                "Игра отдаёт модуль скорости, но не её направление. Нельзя безопасно принять нос за направление полёта на ходу: остановись до 0,5 м/с и начни движение. После начала движения HUD сам восстановит вектор по ускорениям.",
             )
 
         ok = self.estimator.align_to_ship(sample)
@@ -2462,9 +2600,9 @@ class FlightVectorHUD:
         self.last_alignment_time = now
         self.last_alignment_sample_age = sample_age
         self.last_alignment_speed = sample_speed
-        self.last_alignment_detail = "fresh sample accepted; initial vector materialized"
-        self._set_lifecycle(vector_state="ACTIVE", detail="manual F10 alignment accepted using fresh live sample")
-        self.status = "ВЕКТОР ВЫРОВНЕН ПО НОСУ • НАЧАЛЬНЫЙ ВЕКТОР РАССЧИТАН"
+        self.last_alignment_detail = "fresh near-zero-speed sample accepted; inertial tracking seeded from rest"
+        self._set_lifecycle(vector_state="ACTIVE", detail="manual F10 initialization accepted at near-zero speed")
+        self.status = "ОТСЛЕЖИВАНИЕ СКОРОСТИ ИНИЦИАЛИЗИРОВАНО ИЗ ПОКОЯ"
         self.state_log.write(
             "MANUAL_ALIGNMENT_SUCCESS", calibration_state=self.calibration_state,
             vector_state=self.vector_state,
@@ -2481,13 +2619,13 @@ class FlightVectorHUD:
                     self.estimator.last_diagnostics, self.estimator,
                     profile_identity=self.active_profile_identity,
                     queue_drop_count=self.worker.queue_drop_count,
-                    detail="Manual Ctrl+Shift+F10 accepted; nose direction used as initial velocity direction",
+                    detail="Manual Ctrl+Shift+F10 accepted at near-zero speed; velocity starts at zero and is reconstructed from acceleration history",
                 )
             except Exception as exc:
                 self.vector_diagnostics_error = f"{type(exc).__name__}: {exc}"
         self._show_toast(
-            "НАЧАЛЬНЫЙ ВЕКТОР РАССЧИТАН",
-            f"Привязка выполнена по свежему образцу: скорость {sample_speed:.1f} м/с. Теперь X/Y/Z будут изменяться при вращении и изменении дрейфа.",
+            "ОТСЛЕЖИВАНИЕ ЗАПУЩЕНО",
+            "Вектор скорости начат с нуля. Теперь ускорения постепенно изменяют мировую скорость, а конус показывает её относительно корпуса.",
             self.ACCENT2,
         )
         self._draw()
@@ -2791,7 +2929,7 @@ class FlightVectorHUD:
                     self.latest_sample = sample
                     try:
                         if self.demo and self.estimator.calibrated and self.estimator.v_world is None:
-                            self.estimator.align_to_ship(sample)
+                            self.estimator.align_to_ship(sample, allow_moving=True)
                         self.latest_vector = self.estimator.update(sample)
                         if not self.estimator.calibrated:
                             missing_state = "INVALID" if self.calibration_state == "INVALID" else "MISSING"
@@ -2816,6 +2954,8 @@ class FlightVectorHUD:
                             "speed": sample.speed, "vector_speed": None,
                             "surge": 0.0, "sway": 0.0, "heave": 0.0,
                             "valid": False, "confidence": 0.0, "drift_pct": 0.0,
+                            "velocity_body_mps": None, "velocity_world_mps": None,
+                            "acceleration_body_mps2": None,
                             "state": "ОШИБКА РАСЧЁТА ВЕКТОРА",
                         }
                     if getattr(self, "vector_diagnostics_logger", None) is not None:
@@ -2986,7 +3126,7 @@ class FlightVectorHUD:
         """
         c = self.canvas
         c.create_rectangle(x, y, x + w, y + h, fill=self.PANEL, outline=self.PANEL_EDGE, width=1)
-        self._draw_text(x + 12, y + 13, "3D ВЕКТОР ДВИЖЕНИЯ", self.TEXT, 9, "w", "bold")
+        self._draw_text(x + 12, y + 13, "3D ВЕКТОР СКОРОСТИ", self.TEXT, 9, "w", "bold")
         self._draw_text(x + w - 12, y + 13, "ВИД ИЗ КАБИНЫ  •  +Z В ЭКРАН", self.MUTED, 7, "e")
 
         vx, vy, vz = vector if vector is not None else (None, None, None)
@@ -3082,9 +3222,9 @@ class FlightVectorHUD:
 
         sample = self.latest_sample
         channels = [
-            ("X / SWAY", sample.sway if sample is not None else None, self.ACCENT2),
-            ("Y / HEAVE", sample.heave if sample is not None else None, "#b8a5ff"),
-            ("Z / SURGE", sample.surge if sample is not None else None, "#f4c66b"),
+            ("ACCEL X / SWAY", sample.sway if sample is not None else None, self.ACCENT2),
+            ("ACCEL Y / HEAVE", sample.heave if sample is not None else None, "#b8a5ff"),
+            ("ACCEL Z / SURGE", sample.surge if sample is not None else None, "#f4c66b"),
         ]
         cell_gap = 10
         cell_w = (w - 24 - cell_gap * 2) / 3
@@ -3209,7 +3349,7 @@ class FlightVectorHUD:
         c.create_rectangle(0, 0, 800, 36, fill="#0b1a2a", outline="")
         mode_tag = "  •  DEMO" if self.demo else ""
         self._draw_text(12, 11, f"ED / FLIGHT VECTOR  •  {APP_VERSION}{mode_tag}", self.TEXT, 9, "w", "bold")
-        self._draw_text(12, 26, "LIVE TELEMETRY  •  BODY-FRAME VELOCITY  •  RAW INPUTS", self.MUTED, 6, "w")
+        self._draw_text(12, 26, "LIVE TELEMETRY  •  BODY-RELATIVE VELOCITY ESTIMATE  •  RAW ACCEL INPUTS", self.MUTED, 6, "w")
 
         sample = self.latest_sample
         now = time.monotonic()
@@ -3261,20 +3401,21 @@ class FlightVectorHUD:
         elif not live or not worker_alive:
             vector_status = "ПРОФИЛЬ ЕСТЬ  •  НЕТ АКТУАЛЬНОЙ ТЕЛЕМЕТРИИ"
         elif not vector_valid:
-            vector_status = "ПРОФИЛЬ ЕСТЬ  •  НАЖМИ CTRL+SHIFT+F10 ДЛЯ ПРИВЯЗКИ"
+            vector_status = "ПРОФИЛЬ ЕСТЬ  •  ДЛЯ НАПРАВЛЕНИЯ НУЖЕН СТАРТ ИЗ ПОКОЯ"
         else:
-            # This percentage checks scalar-speed consistency only. It is not a
-            # confidence score for the direction or Euler-axis convention.
-            vector_status = f"ВЕКТОР ACTIVE  •  SPEED FIT {self.latest_vector.get('speed_fit_pct', self.latest_vector.get('confidence', 0)):.0f}%"
+            # This percentage checks the scalar magnitude only, never direction.
+            vector_status = f"ВЕКТОР СКОРОСТИ ACTIVE  •  МОДУЛЬ OK {self.latest_vector.get('speed_fit_pct', self.latest_vector.get('confidence', 0)):.0f}%"
         speed_line = (f"GAME {speed:.1f} m/s  •  VECTOR {vector_speed:.1f} m/s" if speed is not None and vector_speed is not None
                       else (f"GAME {speed:.1f} m/s  •  VECTOR —" if speed is not None else "GAME —  •  VECTOR —"))
         self._draw_text(780, 26, f"{vector_status[:39]}   |   {speed_line}", self.TEXT, 6, "e", "bold")
 
         body_y, body_h = 44, 250
-        self._draw_vector_view(10, body_y, 490, body_h,
-                               (self.latest_vector.get("sway", 0.0),
-                                self.latest_vector.get("heave", 0.0),
-                                self.latest_vector.get("surge", 0.0)), vector_valid)
+        # The cone consumes only the explicitly named BODY-FRAME VELOCITY.
+        # Raw Sway/Heave/Surge acceleration channels are displayed separately
+        # below and can never be used as the cone input by this render path.
+        cone_velocity = velocity_cone_input(self.latest_vector) if vector_valid else None
+        self._draw_vector_view(10, body_y, 490, body_h, cone_velocity,
+                               cone_velocity is not None)
         self._draw_ship_panel(510, body_y, 280, body_h, self.ship_context)
 
         c.create_rectangle(10, 300, 790, 307, fill="#0b1a2a", outline=self.PANEL_EDGE, width=1)
@@ -3366,11 +3507,11 @@ class FlightVectorHUD:
                  font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
         tk.Label(
             win,
-            text=("0.7.4: F10 принимает только свежую LIVE-телеметрию, сразу проверяет X/Y/Z и не подтверждает привязку на устаревших данных. "
-                  "Защита единственного экземпляра предотвращает конфликт глобальных клавиш. "
-                  "Центральный вектор и X/Y/Z — вычисленная скорость в м/с относительно корпуса. "
-                  "INPUT G и ATTITUDE — исходные игровые данные для проверки входящего сигнала. "
-                  "PITCH/ROLL/YAW показываются в RAW; выбранная трактовка углов влияет на расчёт и помечается отдельно."),
+            text=("0.7.11: центральный 3D-конус получает только оценённый вектор СКОРОСТИ относительно корпуса. "
+                  "Sway/Heave/Surge используются как ускорения и интегрируются во времени — они не подаются в конус напрямую. "
+                  "Speed сверяет только модуль, а Pitch/Roll/Yaw задают ориентацию корпуса. "
+                  "Если HUD запущен уже в полёте без накопленной истории, направление неизвестно: начни отслеживание почти с нулевой скорости. "
+                  "F10 не переориентирует активный вектор по носу и сохраняет текущую инерционную оценку."),
             bg=self.BG, fg=self.MUTED, justify="left", wraplength=460,
             font=("Segoe UI", 9),
         ).pack(anchor="w", padx=18, pady=(0, 10))
@@ -3388,7 +3529,7 @@ class FlightVectorHUD:
                 activebackground="#0b1a2a", activeforeground=self.ACCENT,
                 font=("Segoe UI", 8), anchor="w"
             ).pack(anchor="w", padx=12, pady=1)
-        tk.Label(unit_box, text="RAW P/R/Y остаются видимыми в основном HUD. Изменение единиц не удаляет калибровку, но сбрасывает направление: проверь ориентацию и нажми Ctrl+Shift+F10.",
+        tk.Label(unit_box, text="RAW P/R/Y остаются видимыми в основном HUD. Изменение единиц не удаляет калибровку, но сбрасывает оценку направления. Для нового старта остановись до 0,5 м/с; F10 на ходу не принимает нос за направление полёта.",
                  bg="#0b1a2a", fg=self.MUTED, justify="left", wraplength=460,
                  font=("Segoe UI", 7)).pack(anchor="w", padx=10, pady=(2, 8))
 
@@ -3397,7 +3538,7 @@ class FlightVectorHUD:
             metrics = self.estimator.calibration.get("metrics", {})
             cal_text = (
                 "КАЛИБРОВКА: СОХРАНЕНА И ПРИНЯТА РАСЧЁТНЫМ МОДУЛЕМ\n"
-                f"Вектор: {'АКТИВЕН' if self.vector_state == 'ACTIVE' else 'НУЖНА НАЧАЛЬНАЯ ПРИВЯЗКА'}\n"
+                f"Вектор: {'АКТИВЕН' if self.vector_state == 'ACTIVE' else 'НУЖЕН СТАРТ ИЗ ПОКОЯ'}\n"
                 f"Surge + {gains['surge_forward']:.2f} | Surge − {gains['surge_reverse']:.2f}\n"
                 f"Sway ± {gains['sway_symmetric']:.2f} | Heave ± {gains['heave_symmetric']:.2f}\n"
                 f"RMSE {metrics.get('rmse_mps', 0.0):.2f} м/с • {metrics.get('samples', 0)} измерений\n"

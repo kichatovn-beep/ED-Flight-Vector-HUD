@@ -1,0 +1,35 @@
+ED Flight Vector HUD 0.7.11 — TEST REPORT
+Date: 2026-12-02
+
+AUTOMATED TESTS
+- Python syntax compilation: PASS (ed_flightvector_hud.py, ship_state.py)
+- unittest suite: PASS — 74 tests
+- Coverage includes:
+  * explicit velocity-only cone input (no acceleration/legacy fallback)
+  * inertial velocity preserved while the ship yaws/pitches/rolls
+  * braking acceleration does not immediately reverse velocity direction
+  * velocity reverses only after integrated braking reaches zero
+  * reverse launch from rest uses integrated velocity, not raw acceleration
+  * F10 preserves active inertial velocity while moving
+  * F10 refuses to infer direction from scalar Speed while moving
+  * startup tracking from near-zero speed
+  * existing cone geometry, taskbar/window, telemetry loop, profile isolation, and process discovery regressions
+
+GUI SMOKE (Linux Xvfb, synthetic demo telemetry; NOT a Windows/Elite Dangerous test)
+- Window remained alive until external 6-second smoke timeout.
+- UI ticks: 103
+- UI rate at capture: 20.82 Hz
+- Telemetry worker: alive
+- Worker samples: 128
+- Worker loops: 128
+- Queue depth: 2
+- Dropped queue items: 0
+- UI last error: none
+- Worker error: none
+- Vector diagnostics file created and populated (138 CSV rows including app event rows).
+- Demo body velocity and world velocity were logged separately; cone_input_kind=BODY_FRAME_VELOCITY_ONLY.
+
+LIMITATIONS
+- No Windows EXE build was performed in this Linux environment.
+- No live Elite Dangerous process was available for an in-game validation of 0.7.11.
+- This project reconstructs velocity direction by integrating calibrated acceleration; Speed provides magnitude only. A long telemetry gap while moving invalidates the direction estimate rather than inventing one.

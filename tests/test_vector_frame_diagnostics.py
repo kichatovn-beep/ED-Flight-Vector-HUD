@@ -51,7 +51,7 @@ class VectorFrameDiagnosticsTests(unittest.TestCase):
     def test_world_velocity_remains_constant_while_body_projection_changes(self):
         estimator = hud.VectorEstimator(PROFILE)
         first = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 0, 0.0)
-        estimator.align_to_ship(first)
+        estimator.align_to_ship(first, allow_moving=True)
         original_world = list(estimator.v_world)
 
         yawed = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 1.016, 0.05)
@@ -73,7 +73,7 @@ class VectorFrameDiagnosticsTests(unittest.TestCase):
     def test_diagnostics_capture_all_intermediate_coordinate_frames(self):
         estimator = hud.VectorEstimator(PROFILE)
         sample = hud.TelemetrySample(122.5966, 0, 0, 0, 0.566, -1.18, 1.016, 12.0)
-        estimator.align_to_ship(sample)
+        estimator.align_to_ship(sample, allow_moving=True)
         estimator.update(sample)
         diag = estimator.last_diagnostics
         self.assertIn("rotation_matrix", diag)
@@ -88,7 +88,7 @@ class VectorFrameDiagnosticsTests(unittest.TestCase):
             logger = hud.VectorDiagnosticsCsvLogger(temp_dir)
             estimator = hud.VectorEstimator(PROFILE)
             initial = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 0.0, 3.0)
-            estimator.align_to_ship(initial)
+            estimator.align_to_ship(initial, allow_moving=True)
             sample = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, math.pi / 2, 3.05)
             result = estimator.update(sample)
             logger.write("SAMPLE", sample, result, estimator.last_diagnostics, estimator)
@@ -105,7 +105,7 @@ class VectorFrameDiagnosticsTests(unittest.TestCase):
     def test_orientation_delta_and_euler_rate_are_logged_as_diagnostics(self):
         estimator = hud.VectorEstimator(PROFILE)
         initial = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 0.0, 1.0)
-        estimator.align_to_ship(initial)
+        estimator.align_to_ship(initial, allow_moving=True)
 
         turned = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, math.pi / 2, 1.25)
         estimator.update(turned)
@@ -124,7 +124,7 @@ class VectorFrameDiagnosticsTests(unittest.TestCase):
     def test_orientation_delta_wraps_cleanly_across_180_degrees(self):
         estimator = hud.VectorEstimator(PROFILE)
         initial = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, math.radians(179.0), 1.0)
-        estimator.align_to_ship(initial)
+        estimator.align_to_ship(initial, allow_moving=True)
         wrapped = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, math.radians(-179.0), 1.1)
         estimator.update(wrapped)
         self.assertAlmostEqual(estimator.last_diagnostics["orientation_delta_yaw_deg"], 2.0, places=5)
@@ -134,7 +134,7 @@ class VectorFrameDiagnosticsTests(unittest.TestCase):
             logger = hud.VectorDiagnosticsCsvLogger(temp_dir)
             estimator = hud.VectorEstimator(PROFILE)
             initial = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, 0.0, 1.0)
-            estimator.align_to_ship(initial)
+            estimator.align_to_ship(initial, allow_moving=True)
             sample = hud.TelemetrySample(100.0, 0, 0, 0, 0, 0, math.pi / 4, 1.5)
             result = estimator.update(sample)
             logger.write("SAMPLE", sample, result, estimator.last_diagnostics, estimator)
@@ -153,6 +153,76 @@ class VectorFrameDiagnosticsTests(unittest.TestCase):
             worker._put_latest(value)
         self.assertEqual(worker.queue_drop_count, 1)
         self.assertEqual([worker.queue.get_nowait() for _ in range(3)], [2, 3, 4])
+
+    def test_braking_acceleration_does_not_immediately_reverse_velocity_cone(self):
+        estimator = hud.VectorEstimator(PROFILE)
+        # Seed a known +Z inertial velocity for this controlled observer test.
+        first = hud.TelemetrySample(100.0, 0, 0, -1.0, 0, 0, 0, 0.0)
+        self.assertTrue(estimator.align_to_ship(first, allow_moving=True))
+
+        # Reverse thrust is now a -Z acceleration while actual velocity remains +Z.
+        sample = hud.TelemetrySample(95.5, 0, 0, -1.0, 0, 0, 0, 0.1)
+        result = estimator.update(sample)
+        self.assertLess(result["acceleration_body_mps2"][2], 0.0)
+        self.assertGreater(result["velocity_body_mps"][2], 0.0)
+        self.assertGreater(hud.velocity_cone_input(result)[2], 0.0)
+        self.assertAlmostEqual(result["velocity_body_mps"][2], 95.5, places=5)
+
+    def test_velocity_reverses_only_after_integrated_braking_reaches_zero(self):
+        estimator = hud.VectorEstimator(PROFILE)
+        first = hud.TelemetrySample(100.0, 0, 0, -1.0, 0, 0, 0, 0.0)
+        estimator.align_to_ship(first, allow_moving=True)
+        result = None
+        # Decelerate in 0.1-second samples at 45 m/s². Until Speed reaches zero,
+        # the velocity cone must stay forward even though acceleration is -Z.
+        for step in range(1, 23):
+            speed = max(0.0, 100.0 - 4.5 * step)
+            sample = hud.TelemetrySample(speed, 0, 0, -1.0, 0, 0, 0, step * 0.1)
+            result = estimator.update(sample)
+            if speed > 0.5:
+                self.assertGreater(result["velocity_body_mps"][2], 0.0)
+        stopped = hud.TelemetrySample(0.0, 0, 0, -1.0, 0, 0, 0, 2.3)
+        estimator.update(stopped)
+        reverse = hud.TelemetrySample(4.5, 0, 0, -1.0, 0, 0, 0, 2.4)
+        result = estimator.update(reverse)
+        self.assertLess(result["velocity_body_mps"][2], 0.0)
+        self.assertEqual(hud.velocity_cone_input(result)[2] < 0.0, True)
+
+    def test_reverse_launch_from_rest_uses_integrated_velocity_not_raw_acceleration(self):
+        estimator = hud.VectorEstimator(PROFILE)
+        first = hud.TelemetrySample(0.0, 0, 0, -1.0, 0, 0, 0, 0.0)
+        result0 = estimator.update(first)
+        self.assertTrue(result0["valid"])
+        self.assertIsNone(hud.velocity_cone_input(result0))  # zero speed: no cone
+        moving = hud.TelemetrySample(4.5, 0, 0, -1.0, 0, 0, 0, 0.1)
+        result = estimator.update(moving)
+        self.assertLess(result["velocity_body_mps"][2], 0.0)
+        self.assertEqual(result["acceleration_body_mps2"][2], -45.0)
+        self.assertEqual(hud.velocity_cone_input(result)[2] < 0.0, True)
+
+    def test_cone_input_requires_explicit_body_velocity_and_never_falls_back_to_acceleration(self):
+        result = {
+            "valid": True,
+            "velocity_body_mps": [12.0, -4.0, 40.0],
+            "acceleration_body_mps2": [0.0, 0.0, -45.0],
+            "sway": 0.0, "heave": 0.0, "surge": -45.0,
+        }
+        self.assertEqual(hud.velocity_cone_input(result), (12.0, -4.0, 40.0))
+        legacy_only = {"valid": True, "sway": 0.0, "heave": 0.0, "surge": -45.0,
+                       "acceleration_body_mps2": [0.0, 0.0, -45.0]}
+        self.assertIsNone(hud.velocity_cone_input(legacy_only))
+
+    def test_acceleration_direction_and_velocity_direction_are_logged_separately(self):
+        estimator = hud.VectorEstimator(PROFILE)
+        first = hud.TelemetrySample(100.0, 0, 0, -1.0, 0, 0, 0, 0.0)
+        estimator.align_to_ship(first, allow_moving=True)
+        estimator.update(hud.TelemetrySample(95.5, 0, 0, -1.0, 0, 0, 0, 0.1))
+        diag = estimator.last_diagnostics
+        self.assertEqual(diag["velocity_vector_kind"], "INERTIAL_VELOCITY_ESTIMATE")
+        self.assertEqual(diag["cone_input_kind"], "BODY_FRAME_VELOCITY_ONLY")
+        self.assertLess(diag["acceleration_parallel_to_velocity_mps2"], 0.0)
+        self.assertAlmostEqual(diag["velocity_direction_delta_deg"], 0.0, places=5)
+
 
 
 if __name__ == "__main__":

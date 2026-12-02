@@ -88,20 +88,9 @@ class AlignmentGuardTests(unittest.TestCase):
         self.assertIn("ОСТАНОВЛЕН", app.last_alignment_detail)
         self.assertIsNone(app.estimator.v_world)
 
-    def test_alignment_rejects_zero_speed_instead_of_claiming_success(self):
+    def test_alignment_initializes_velocity_from_rest(self):
         sample = module.TelemetrySample(
             speed=0.1, sway=0.0, heave=0.0, surge=0.0,
-            pitch=0.0, roll=0.0, yaw=0.0,
-            timestamp=time.monotonic(),
-        )
-        app = self.make_app(sample)
-        self.assertFalse(app.reset_vector())
-        self.assertIn("СКОРОСТЬ СЛИШКОМ МАЛА", app.last_alignment_detail)
-        self.assertIsNone(app.estimator.v_world)
-
-    def test_valid_alignment_immediately_materializes_vector(self):
-        sample = module.TelemetrySample(
-            speed=42.0, sway=0.0, heave=0.0, surge=0.0,
             pitch=0.0, roll=0.0, yaw=0.0,
             timestamp=time.monotonic(),
         )
@@ -109,12 +98,56 @@ class AlignmentGuardTests(unittest.TestCase):
         self.assertTrue(app.reset_vector())
         self.assertEqual(app.last_alignment_status, "SUCCESS")
         self.assertTrue(app.latest_vector["valid"])
-        self.assertAlmostEqual(app.latest_vector["surge"], 42.0, places=4)
-        self.assertAlmostEqual(app.latest_vector["sway"], 0.0, places=4)
-        self.assertAlmostEqual(app.latest_vector["heave"], 0.0, places=4)
+        self.assertEqual(app.latest_vector["velocity_body_mps"], [0.0, 0.0, 0.0])
+        self.assertAlmostEqual(app.latest_vector["vector_speed"], 0.0, places=6)
         self.assertEqual(app.vector_state, "ACTIVE")
-        self.assertEqual(app.toasts[-1][0], "НАЧАЛЬНЫЙ ВЕКТОР РАССЧИТАН")
+        self.assertEqual(app.toasts[-1][0], "ОТСЛЕЖИВАНИЕ ЗАПУЩЕНО")
         self.assertTrue(any(event == "MANUAL_ALIGNMENT_SUCCESS" for event, _ in app.state_log.events))
+
+    def test_alignment_rejects_moving_ship_when_direction_is_unknown(self):
+        sample = module.TelemetrySample(
+            speed=42.0, sway=0.0, heave=0.0, surge=0.0,
+            pitch=0.0, roll=0.0, yaw=0.0,
+            timestamp=time.monotonic(),
+        )
+        app = self.make_app(sample)
+        self.assertFalse(app.reset_vector())
+        self.assertIn("НАЧАТЬ ИЗ ПОКОЯ", app.last_alignment_detail)
+        self.assertIsNone(app.estimator.v_world)
+        self.assertEqual(app.toasts[-1][0], "НУЖНО НАЧАТЬ ИЗ ПОКОЯ")
+
+    def test_f10_preserves_active_inertial_vector_while_moving(self):
+        sample = module.TelemetrySample(
+            speed=42.0, sway=0.0, heave=0.0, surge=0.0,
+            pitch=0.0, roll=0.0, yaw=0.0,
+            timestamp=time.monotonic(),
+        )
+        app = self.make_app(sample)
+        app.estimator.v_world = [12.0, -4.0, 40.0]
+        app.estimator.last_time = sample.timestamp
+        app.estimator.last_sample = sample
+        app.estimator.last_speed = sample.speed
+        app.latest_vector = {
+            "valid": True, "vector_speed": 42.0,
+            "velocity_body_mps": [12.0, -4.0, 40.0],
+        }
+        self.assertTrue(app.reset_vector())
+        self.assertEqual(app.last_alignment_status, "PRESERVED")
+        self.assertEqual(app.estimator.v_world, [12.0, -4.0, 40.0])
+        self.assertEqual(app.latest_vector["velocity_body_mps"], [12.0, -4.0, 40.0])
+        self.assertEqual(app.toasts[-1][0], "ВЕКТОР СКОРОСТИ СОХРАНЁН")
+        self.assertTrue(any(event == "MANUAL_ALIGNMENT_PRESERVED" for event, _ in app.state_log.events))
+
+    def test_low_level_moving_seed_requires_explicit_assumption(self):
+        sample = module.TelemetrySample(
+            speed=42.0, sway=0.0, heave=0.0, surge=0.0,
+            pitch=0.0, roll=0.0, yaw=0.0, timestamp=1.0,
+        )
+        estimator = module.VectorEstimator(PROFILE)
+        self.assertFalse(estimator.align_to_ship(sample))
+        self.assertIsNone(estimator.v_world)
+        self.assertTrue(estimator.align_to_ship(sample, allow_moving=True))
+        self.assertAlmostEqual(estimator.v_world[2], 42.0, places=6)
 
 
 class FakeKernel32:
