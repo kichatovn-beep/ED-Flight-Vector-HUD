@@ -1,6 +1,6 @@
 ED Flight Vector HUD
-Version: 0.7.11-INERTIAL-VELOCITY-LOCK
+Version: 0.7.12-CLICKSAFE-ZEROBIAS-SHIP-MODULE
 Build target: Windows 10/11 x64
 Telemetry source: read-only EliteDangerous64.exe process memory + local Journal/Status files
 
-0.7.11 locks the 3D cone input to an explicitly named body-frame velocity estimate. Calibrated Sway/Heave/Surge acceleration is integrated into a world-space inertial velocity; scalar Speed corrects magnitude only; Pitch/Roll/Yaw transform the result into ship-body X/Y/Z. F10 no longer seeds a moving ship's direction from the nose: it preserves an active vector or initializes tracking only at near-zero speed.
+0.7.12 adds stationary acceleration-baseline capture before inertial integration, a borderless click-through/no-activate main HUD window, and an optional independent ship/TTX overlay panel. See CHANGELOG_0_7_12_RU.md and TESTS_0_7_12.txt for scope and limitations.

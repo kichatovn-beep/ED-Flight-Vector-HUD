@@ -190,15 +190,22 @@ class VectorFrameDiagnosticsTests(unittest.TestCase):
 
     def test_reverse_launch_from_rest_uses_integrated_velocity_not_raw_acceleration(self):
         estimator = hud.VectorEstimator(PROFILE)
-        first = hud.TelemetrySample(0.0, 0, 0, -1.0, 0, 0, 0, 0.0)
-        result0 = estimator.update(first)
-        self.assertTrue(result0["valid"])
-        self.assertIsNone(hud.velocity_cone_input(result0))  # zero speed: no cone
-        moving = hud.TelemetrySample(4.5, 0, 0, -1.0, 0, 0, 0, 0.1)
+        # First capture a quiet baseline with no thrust. The first moving sample
+        # is deliberately reverse thrust; it must not be absorbed as zero bias.
+        result0 = None
+        for index in range(21):
+            stationary = hud.TelemetrySample(0.0, 0, 0, 0.0, 0, 0, 0, index * 0.05)
+            result0 = estimator.update(stationary)
+        self.assertTrue(estimator.zero_bias_ready)
+        self.assertFalse(result0["valid"])  # baseline capture itself is not a velocity vector
+        self.assertIsNone(hud.velocity_cone_input(result0))
+
+        moving = hud.TelemetrySample(4.5, 0, 0, -1.0, 0, 0, 0, 1.05)
         result = estimator.update(moving)
+        self.assertTrue(result["valid"])
         self.assertLess(result["velocity_body_mps"][2], 0.0)
         self.assertEqual(result["acceleration_body_mps2"][2], -45.0)
-        self.assertEqual(hud.velocity_cone_input(result)[2] < 0.0, True)
+        self.assertLess(hud.velocity_cone_input(result)[2], 0.0)
 
     def test_cone_input_requires_explicit_body_velocity_and_never_falls_back_to_acceleration(self):
         result = {

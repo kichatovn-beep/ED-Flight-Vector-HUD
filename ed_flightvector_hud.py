@@ -33,7 +33,7 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.11-INERTIAL-VELOCITY-LOCK"
+APP_VERSION = "0.7.12-CLICKSAFE-ZEROBIAS-SHIP-MODULE"
 ROTATION_MODEL_ID = "R_yaw_Y @ R_pitch_X @ R_roll_Z; body_to_world"
 BODY_FRAME_CONVENTION = "X=right;Y=up;Z=forward"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
@@ -151,14 +151,16 @@ def _set_ctypes_signature(function, argtypes, restype):
         pass
 
 
-def apply_windows_taskbar_style(hwnd, user32=None, opacity=0.94, click_through=True):
-    """Apply a managed, borderless taskbar window with explicit layered opacity.
+def apply_windows_taskbar_style(hwnd, user32=None, opacity=0.94, click_through=True,
+                                taskbar_window=True):
+    """Apply a borderless layered HWND with reliable mouse pass-through.
 
-    All Win32 signatures are declared (especially SetWindowPos, whose HWND was
-    previously passed through ctypes' default c_int conversion on 64-bit Windows).
-    Opacity is set explicitly with SetLayeredWindowAttributes rather than Tk's
-    platform-dependent wm -alpha path.
-    `user32` is injectable for deterministic unit tests off Windows.
+    Tk may return a widget HWND rather than the outer top-level HWND. Resolve
+    GA_ROOT before changing styles. The main HUD uses APPWINDOW so it retains a
+    taskbar button; auxiliary ship data uses TOOLWINDOW so it does not create a
+    second taskbar button. WS_EX_TRANSPARENT on a layered window passes mouse
+    hit-testing to the application underneath; WS_EX_NOACTIVATE prevents focus
+    theft when click-through is temporarily disabled.
     """
     if user32 is None:
         if os.name != "nt":
@@ -176,7 +178,9 @@ def apply_windows_taskbar_style(hwnd, user32=None, opacity=0.94, click_through=T
     WS_EX_TOOLWINDOW = 0x00000080
     WS_EX_APPWINDOW = 0x00040000
     WS_EX_LAYERED = 0x00080000
+    WS_EX_NOACTIVATE = 0x08000000
     LWA_ALPHA = 0x00000002
+    GA_ROOT = 2
     SWP_NOSIZE = 0x0001
     SWP_NOMOVE = 0x0002
     SWP_NOZORDER = 0x0004
@@ -188,6 +192,7 @@ def apply_windows_taskbar_style(hwnd, user32=None, opacity=0.94, click_through=T
         set_long = user32.SetWindowLongPtrW
         set_pos = user32.SetWindowPos
         set_layered = user32.SetLayeredWindowAttributes
+        get_ancestor = getattr(user32, "GetAncestor", None)
         _set_ctypes_signature(get_long, [ctypes.c_void_p, ctypes.c_int], ctypes.c_ssize_t)
         _set_ctypes_signature(set_long, [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t], ctypes.c_ssize_t)
         _set_ctypes_signature(
@@ -201,22 +206,27 @@ def apply_windows_taskbar_style(hwnd, user32=None, opacity=0.94, click_through=T
             [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_ubyte, ctypes.c_uint],
             ctypes.c_int,
         )
+        if get_ancestor is not None:
+            _set_ctypes_signature(get_ancestor, [ctypes.c_void_p, ctypes.c_uint], ctypes.c_void_p)
+            resolved = get_ancestor(hwnd, GA_ROOT)
+            if resolved:
+                hwnd = resolved
 
         style = int(get_long(hwnd, GWL_STYLE))
         style &= ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
         set_long(hwnd, GWL_STYLE, style)
 
         ex_style = int(get_long(hwnd, GWL_EXSTYLE))
-        ex_style &= ~WS_EX_TOOLWINDOW
-        ex_style |= WS_EX_APPWINDOW | WS_EX_LAYERED
-        if click_through:
-            ex_style |= WS_EX_TRANSPARENT
+        ex_style &= ~(WS_EX_TOOLWINDOW | WS_EX_APPWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+        ex_style |= WS_EX_LAYERED
+        if taskbar_window:
+            ex_style |= WS_EX_APPWINDOW
         else:
-            ex_style &= ~WS_EX_TRANSPARENT
+            ex_style |= WS_EX_TOOLWINDOW
+        if click_through:
+            ex_style |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
         set_long(hwnd, GWL_EXSTYLE, ex_style)
 
-        # Correctly typed HWND prevents 64-bit handle truncation. FRAMECHANGED
-        # forces Windows to apply removal of the caption/non-client frame now.
         pos_ok = set_pos(
             hwnd, None, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
@@ -224,6 +234,19 @@ def apply_windows_taskbar_style(hwnd, user32=None, opacity=0.94, click_through=T
         if not pos_ok:
             raise OSError(ctypes.get_last_error() if os.name == "nt" else 0,
                           "SetWindowPos failed while refreshing HUD window styles")
+
+        # Read back the styles: Tk/the window manager can recreate or wrap an
+        # HWND, so a successful SetWindowLongPtr return is not enough.
+        actual_style = int(get_long(hwnd, GWL_STYLE))
+        actual_ex_style = int(get_long(hwnd, GWL_EXSTYLE))
+        if actual_style & WS_CAPTION:
+            raise RuntimeError("WS_CAPTION remained set on the top-level HWND")
+        if click_through and not (actual_ex_style & WS_EX_TRANSPARENT):
+            raise RuntimeError("WS_EX_TRANSPARENT was not retained")
+        if click_through and not (actual_ex_style & WS_EX_NOACTIVATE):
+            raise RuntimeError("WS_EX_NOACTIVATE was not retained")
+        if taskbar_window and not (actual_ex_style & WS_EX_APPWINDOW):
+            raise RuntimeError("WS_EX_APPWINDOW was not retained")
 
         alpha_byte = int(round(normalize_window_opacity(opacity) * 255))
         if not set_layered(hwnd, 0, alpha_byte, LWA_ALPHA):
@@ -248,6 +271,8 @@ DEFAULT_SETTINGS = {
     "angles_degrees": False,
     "rotation_unit": "radians",
     "click_through": True,
+    # Ship/loadout information is an independent optional overlay window.
+    "show_ship_panel": False,
 }
 
 # Coordinate convention used by the HUD:
@@ -1218,6 +1243,91 @@ class VectorEstimator:
         self.alignment_count = 0
         self.alignment_timestamp = None
         self.alignment_speed = None
+        # Elite's motion telemetry exposes G-force channels, which can contain
+        # a stationary specific-force/gravity baseline. Learn that baseline
+        # from a short no-thrust, near-zero-speed period before integrating.
+        self.zero_bias_world_mps2 = None
+        self.zero_bias_body_mps2 = None
+        self.zero_bias_reference_sample = None
+        self.zero_bias_samples = []
+        self.zero_bias_ready = False
+        self.zero_bias_capture_duration_s = 1.0
+        self.zero_bias_min_samples = 20
+        self.zero_bias_state = "NOT_CAPTURED"
+        self.zero_bias_spread_mps2 = None
+
+    def _reset_zero_bias_capture(self):
+        self.zero_bias_world_mps2 = None
+        self.zero_bias_body_mps2 = None
+        self.zero_bias_reference_sample = None
+        self.zero_bias_samples = []
+        self.zero_bias_ready = False
+        self.zero_bias_state = "NOT_CAPTURED"
+        self.zero_bias_spread_mps2 = None
+
+    def _capture_zero_bias_sample(self, sample):
+        """Capture stationary body acceleration and express its bias in world axes.
+
+        This prevents a constant G-force baseline from being integrated for
+        tens of seconds as if it were real translational acceleration.
+        The ship must remain nearly stopped and keep attitude steady for 1 s.
+        """
+        gains = self.calibration["gains_mps2_per_raw"]
+        body_accel = _local_acceleration(sample, gains)
+        reference = self.zero_bias_reference_sample
+        if reference is None:
+            self.zero_bias_reference_sample = sample
+            self.zero_bias_samples = [(float(sample.timestamp), body_accel)]
+            self.zero_bias_state = "CAPTURING"
+            return False
+
+        elapsed = float(sample.timestamp) - float(self.zero_bias_samples[0][0])
+        sample_gap = float(sample.timestamp) - float(self.zero_bias_samples[-1][0])
+        attitude_now = attitude_degrees(sample, self.angles_degrees)
+        attitude_ref = attitude_degrees(reference, self.angles_degrees)
+        attitude_excursion = max(abs(_angle_delta(now, ref))
+                                 for now, ref in zip(attitude_now, attitude_ref))
+        if elapsed < 0.0 or sample_gap < 0.0 or sample_gap > 0.30 or attitude_excursion > 2.0:
+            # Restart the stillness window rather than mixing incompatible
+            # body frames or integrating across a telemetry gap.
+            self.zero_bias_reference_sample = sample
+            self.zero_bias_samples = [(float(sample.timestamp), body_accel)]
+            self.zero_bias_state = "CAPTURING"
+            return False
+
+        self.zero_bias_samples.append((float(sample.timestamp), body_accel))
+        # Bound memory if a very low polling rate makes the window unusually long.
+        self.zero_bias_samples = self.zero_bias_samples[-120:]
+        elapsed = self.zero_bias_samples[-1][0] - self.zero_bias_samples[0][0]
+        if len(self.zero_bias_samples) < self.zero_bias_min_samples or elapsed < self.zero_bias_capture_duration_s:
+            self.zero_bias_state = "CAPTURING"
+            return False
+
+        medians = []
+        spreads = []
+        for axis in range(3):
+            values = sorted(item[1][axis] for item in self.zero_bias_samples)
+            middle = len(values) // 2
+            median = (values[middle] if len(values) % 2 else
+                      (values[middle - 1] + values[middle]) * 0.5)
+            deviations = sorted(abs(value - median) for value in values)
+            p95 = deviations[min(len(deviations) - 1, int(0.95 * (len(deviations) - 1)))]
+            medians.append(median)
+            spreads.append(p95)
+        self.zero_bias_spread_mps2 = max(spreads)
+        if self.zero_bias_spread_mps2 > 2.5:
+            # Inputs are not quiet enough to call this a stationary baseline.
+            # Slide the window forward and continue collecting.
+            self.zero_bias_samples = self.zero_bias_samples[-self.zero_bias_min_samples:]
+            self.zero_bias_state = "UNSTABLE"
+            return False
+
+        self.zero_bias_body_mps2 = medians
+        ref_matrix = rotation_matrix(reference.yaw, reference.pitch, reference.roll, self.angles_degrees)
+        self.zero_bias_world_mps2 = mat_vec(ref_matrix, medians)
+        self.zero_bias_ready = True
+        self.zero_bias_state = "READY"
+        return True
 
     @staticmethod
     def _valid_profile(profile):
@@ -1256,7 +1366,16 @@ class VectorEstimator:
                 return False
             vector = candidate
         self.calibration = validated
+        self._reset_zero_bias_capture()
         self.v_world = vector
+        if vector is not None:
+            # This path is used only when the six-axis calibration routine has
+            # supplied its integrated final velocity seed. Calibration itself
+            # begins from a verified near-zero/no-thrust condition.
+            self.zero_bias_body_mps2 = [0.0, 0.0, 0.0]
+            self.zero_bias_world_mps2 = [0.0, 0.0, 0.0]
+            self.zero_bias_ready = True
+            self.zero_bias_state = "CALIBRATION_SEED"
         self.last_time = last_sample.timestamp if last_sample is not None else None
         self.last_speed = last_sample.speed if last_sample is not None else 0.0
         self.last_sample = last_sample
@@ -1279,13 +1398,14 @@ class VectorEstimator:
         self.last_diagnostics = {}
         self.alignment_timestamp = None
         self.alignment_speed = None
+        self._reset_zero_bias_capture()
 
     def _record_diagnostics(self, sample, *, previous_sample=None, dt=None, body_acceleration=None,
                             world_acceleration=None, world_velocity_before_update=None,
                             world_velocity_pre_constraint=None, predicted_speed=None, speed_scale=None,
                             measured_speed_delta_mps=None, acceleration_parallel_mps2=None,
                             acceleration_transverse_mps2=None, velocity_direction_delta_deg=None,
-                            state=None):
+                            world_acceleration_raw=None, state=None):
         """Capture every intermediate needed to audit world-to-body velocity math.
 
         Euler angle rates are finite differences of the orientation channels. They
@@ -1330,7 +1450,18 @@ class VectorEstimator:
             "matrix_orthogonality_error": orthogonality_error,
             "matrix_determinant": determinant,
             "body_acceleration": list(body_acceleration) if body_acceleration is not None else None,
+            "world_acceleration_raw": list(world_acceleration_raw) if world_acceleration_raw is not None else None,
             "world_acceleration": list(world_acceleration) if world_acceleration is not None else None,
+            "world_acceleration_bias": list(self.zero_bias_world_mps2) if self.zero_bias_world_mps2 is not None else None,
+            "zero_bias_body_mps2": list(self.zero_bias_body_mps2) if self.zero_bias_body_mps2 is not None else None,
+            "zero_bias_ready": self.zero_bias_ready,
+            "zero_bias_state": self.zero_bias_state,
+            "zero_bias_samples": len(self.zero_bias_samples),
+            "zero_bias_duration_s": (
+                self.zero_bias_samples[-1][0] - self.zero_bias_samples[0][0]
+                if len(self.zero_bias_samples) > 1 else 0.0
+            ),
+            "zero_bias_spread_mps2": self.zero_bias_spread_mps2,
             "world_velocity_pre_constraint": (
                 list(world_velocity_pre_constraint)
                 if world_velocity_pre_constraint is not None else None
@@ -1358,7 +1489,7 @@ class VectorEstimator:
             "alignment_timestamp": self.alignment_timestamp,
             "alignment_speed_mps": self.alignment_speed,
             "estimator_state": state or self.direction_state,
-            "estimator_valid": bool(local_velocity is not None and self.calibrated),
+            "estimator_valid": bool(local_velocity is not None and self.calibrated and self.zero_bias_ready),
             "speed_fit_pct": self.confidence,
             "speed_fit_error_pct_pre_constraint": self.drift_pct,
         }
@@ -1383,6 +1514,10 @@ class VectorEstimator:
         else:
             matrix = rotation_matrix(sample.yaw, sample.pitch, sample.roll, self.angles_degrees)
             self.v_world = mat_vec(matrix, [0.0, 0.0, sample.speed])
+            self.zero_bias_body_mps2 = [0.0, 0.0, 0.0]
+            self.zero_bias_world_mps2 = [0.0, 0.0, 0.0]
+            self.zero_bias_ready = True
+            self.zero_bias_state = "EXPLICIT_MOVING_TEST_SEED"
             self.direction_state = "НАЧАЛЬНЫЙ ВЕКТОР ПРИНЯТ ПО ОСИ НОСА (ЯВНОЕ ДОПУЩЕНИЕ)"
         self.last_time = sample.timestamp
         self.last_speed = sample.speed
@@ -1406,6 +1541,7 @@ class VectorEstimator:
         dt = None
         body_acceleration = None
         world_acceleration = None
+        world_acceleration_raw = None
         world_velocity_before_update = list(self.v_world) if self.v_world is not None else None
         world_velocity_pre_constraint = list(self.v_world) if self.v_world is not None else None
         measured_speed_delta_mps = speed - self.last_speed if self.v_world is not None else None
@@ -1425,14 +1561,53 @@ class VectorEstimator:
                     "acceleration_body_mps2": None,
                     "state": "КАЛИБРОВКА НЕ ВЫПОЛНЕНА • CTRL+SHIFT+F12"}
 
+        # Do not begin inertial integration until a stationary acceleration
+        # baseline has been captured. A constant Heave/Sway/Surge G-force bias
+        # otherwise accumulates into a completely fictitious velocity vector.
+        if not self.zero_bias_ready:
+            if speed > 0.5:
+                self._reset_zero_bias_capture()
+                self.v_world = None
+                self.last_time = float(sample.timestamp)
+                self.last_sample = sample
+                self.last_speed = speed
+                self.direction_state = "НУЖНА НУЛЕВАЯ БАЗА • ОСТАНОВИСЬ НА 1 СЕКУНДУ БЕЗ ТЯГИ"
+                self._record_diagnostics(sample, previous_sample=previous_sample, state=self.direction_state)
+                return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
+                        "valid": False, "confidence": 0.0, "drift_pct": 0.0,
+                        "velocity_body_mps": None, "velocity_world_mps": None,
+                        "acceleration_body_mps2": None, "state": self.direction_state}
+            captured = self._capture_zero_bias_sample(sample)
+            self.v_world = [0.0, 0.0, 0.0]
+            self.last_time = float(sample.timestamp)
+            self.last_speed = speed
+            self.last_sample = sample
+            if captured:
+                self.direction_state = "НУЛЕВАЯ БАЗА ГОТОВА • МОЖНО НАЧИНАТЬ ДВИЖЕНИЕ"
+            else:
+                elapsed = (self.zero_bias_samples[-1][0] - self.zero_bias_samples[0][0]
+                           if len(self.zero_bias_samples) > 1 else 0.0)
+                self.direction_state = (
+                    f"СБОР НУЛЕВОГО СМЕЩЕНИЯ {elapsed:.1f}/{self.zero_bias_capture_duration_s:.1f}с • НЕ ТРОГАЙ ТЯГУ"
+                )
+            self._record_diagnostics(sample, previous_sample=previous_sample, dt=0.0, state=self.direction_state)
+            return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
+                    "valid": False, "confidence": 0.0, "drift_pct": 0.0,
+                    "velocity_body_mps": None, "velocity_world_mps": [0.0, 0.0, 0.0],
+                    "acceleration_body_mps2": None, "state": self.direction_state}
+
         if self.v_world is None:
             if speed <= 0.5:
-                self.align_to_ship(sample)
-                self.direction_state = "НУЛЕВАЯ СКОРОСТЬ • ГОТОВ К ПОЛЁТУ"
+                self.v_world = [0.0, 0.0, 0.0]
+                self.direction_state = "НУЛЕВАЯ СКОРОСТЬ • ОТСЛЕЖИВАНИЕ ИЗ ПОКОЯ"
                 previous_sample = sample
+                self.last_time = float(sample.timestamp)
+                self.last_sample = sample
+                self.last_speed = speed
             else:
                 self.last_sample = sample
                 self.last_speed = speed
+                self.last_time = float(sample.timestamp)
                 self._record_diagnostics(sample, previous_sample=previous_sample, state="ВЕКТОР НЕ ИНИЦИАЛИЗИРОВАН")
                 return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": 0.0,
@@ -1475,12 +1650,15 @@ class VectorEstimator:
             gains = self.calibration["gains_mps2_per_raw"]
             body_acceleration = _local_acceleration(sample, gains)
             if previous_sample is None:
-                world_acceleration = _world_acceleration(sample, gains, self.angles_degrees)
+                world_acceleration_raw = _world_acceleration(sample, gains, self.angles_degrees)
             else:
-                world_acceleration = _trapezoid_world_acceleration(
+                world_acceleration_raw = _trapezoid_world_acceleration(
                     previous_sample, sample, gains, self.angles_degrees
                 )
-            # Integrate acceleration into the existing inertial velocity state.
+            bias = self.zero_bias_world_mps2 or [0.0, 0.0, 0.0]
+            world_acceleration = [world_acceleration_raw[i] - bias[i] for i in range(3)]
+            # Integrate bias-corrected inertial acceleration into the existing
+            # world velocity. Raw G-force inputs are never passed to the cone.
             # This is the only path by which acceleration can change direction.
             # It is never supplied directly to the visual cone.
             for axis in range(3):
@@ -1519,6 +1697,7 @@ class VectorEstimator:
                 self._record_diagnostics(
                     sample, previous_sample=previous_sample, dt=dt, body_acceleration=body_acceleration,
                     world_acceleration=world_acceleration,
+                    world_acceleration_raw=world_acceleration_raw,
                     world_velocity_before_update=world_velocity_before_update,
                     world_velocity_pre_constraint=world_velocity_pre_constraint,
                     predicted_speed=predicted_speed, speed_scale=None,
@@ -1547,6 +1726,7 @@ class VectorEstimator:
         self._record_diagnostics(
             sample, previous_sample=previous_sample, dt=dt, body_acceleration=body_acceleration,
             world_acceleration=world_acceleration,
+            world_acceleration_raw=world_acceleration_raw,
             world_velocity_before_update=world_velocity_before_update,
             world_velocity_pre_constraint=world_velocity_pre_constraint,
             predicted_speed=predicted_speed, speed_scale=speed_scale,
@@ -1669,6 +1849,9 @@ class VectorDiagnosticsCsvLogger:
     MATRIX_FIELDS = [f"r{row}{col}" for row in range(3) for col in range(3)]
     VECTOR_FIELDS = [
         "body_accel_x_mps2", "body_accel_y_mps2", "body_accel_z_mps2",
+        "world_accel_raw_x_mps2", "world_accel_raw_y_mps2", "world_accel_raw_z_mps2",
+        "world_accel_bias_x_mps2", "world_accel_bias_y_mps2", "world_accel_bias_z_mps2",
+        "zero_bias_body_x_mps2", "zero_bias_body_y_mps2", "zero_bias_body_z_mps2",
         "world_accel_x_mps2", "world_accel_y_mps2", "world_accel_z_mps2",
         "world_vx_pre_constraint_mps", "world_vy_pre_constraint_mps",
         "world_vz_pre_constraint_mps", "world_vx_mps", "world_vy_mps", "world_vz_mps",
@@ -1692,6 +1875,7 @@ class VectorDiagnosticsCsvLogger:
         "measured_speed_delta_mps", "acceleration_parallel_to_velocity_mps2",
         "acceleration_transverse_to_velocity_mps2", "velocity_direction_delta_deg",
         "speed_fit_error_pct_pre_constraint", "speed_fit_pct",
+        "zero_bias_ready", "zero_bias_state", "zero_bias_samples", "zero_bias_duration_s", "zero_bias_spread_mps2",
         "alignment_count", "alignment_timestamp", "alignment_speed_mps",
         "estimator_valid", "estimator_state", "cal_surge_forward", "cal_surge_reverse",
         "cal_sway", "cal_heave", "queue_drop_count", "detail",
@@ -1766,6 +1950,11 @@ class VectorDiagnosticsCsvLogger:
             "velocity_direction_delta_deg": diag.get("velocity_direction_delta_deg", ""),
             "speed_fit_error_pct_pre_constraint": diag.get("speed_fit_error_pct_pre_constraint", ""),
             "speed_fit_pct": result.get("speed_fit_pct", diag.get("speed_fit_pct", "")),
+            "zero_bias_ready": diag.get("zero_bias_ready", ""),
+            "zero_bias_state": diag.get("zero_bias_state", ""),
+            "zero_bias_samples": diag.get("zero_bias_samples", ""),
+            "zero_bias_duration_s": diag.get("zero_bias_duration_s", ""),
+            "zero_bias_spread_mps2": diag.get("zero_bias_spread_mps2", ""),
             "alignment_count": diag.get("alignment_count", ""),
             "alignment_timestamp": diag.get("alignment_timestamp", ""),
             "alignment_speed_mps": diag.get("alignment_speed_mps", ""),
@@ -1781,6 +1970,12 @@ class VectorDiagnosticsCsvLogger:
                     row[f"r{r}{c}"] = f"{float(matrix[r][c]):.10f}"
         self._put_vector(row, ("body_accel_x_mps2", "body_accel_y_mps2", "body_accel_z_mps2"),
                          diag.get("body_acceleration"))
+        self._put_vector(row, ("world_accel_raw_x_mps2", "world_accel_raw_y_mps2", "world_accel_raw_z_mps2"),
+                         diag.get("world_acceleration_raw"))
+        self._put_vector(row, ("world_accel_bias_x_mps2", "world_accel_bias_y_mps2", "world_accel_bias_z_mps2"),
+                         diag.get("world_acceleration_bias"))
+        self._put_vector(row, ("zero_bias_body_x_mps2", "zero_bias_body_y_mps2", "zero_bias_body_z_mps2"),
+                         diag.get("zero_bias_body_mps2"))
         self._put_vector(row, ("world_accel_x_mps2", "world_accel_y_mps2", "world_accel_z_mps2"),
                          diag.get("world_acceleration"))
         self._put_vector(row, ("before_world_vx_mps", "before_world_vy_mps", "before_world_vz_mps"),
@@ -2290,11 +2485,10 @@ class FlightVectorHUD:
             set_windows_app_user_model_id()
         self.root = tk.Tk()
         self.root.title(APP_NAME)
-        self.root.geometry("800x310+52+64")
+        self.root.geometry("520x310+52+64")
         self.root.resizable(False, False)
-        # Keep a managed top-level window so Windows can place it in the taskbar.
-        # The Win32 style helper below removes the visible caption/frame instead.
-        self.root.overrideredirect(False)
+        # Explicit borderless popup; Win32 WS_EX_APPWINDOW keeps its taskbar button.
+        self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg=self.BG)
         try:
@@ -2310,7 +2504,7 @@ class FlightVectorHUD:
             except tk.TclError:
                 pass
 
-        self.canvas = tk.Canvas(self.root, width=800, height=310, bg=self.BG,
+        self.canvas = tk.Canvas(self.root, width=520, height=310, bg=self.BG,
                                 highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         self.latest_sample = None
@@ -2327,6 +2521,9 @@ class FlightVectorHUD:
         self.click_through = bool(self.settings.get("click_through", True))
         self.drag_origin = None
         self.settings_window = None
+        self.ship_window = None
+        self.ship_canvas = None
+        self.ship_panel_enabled = bool(self.settings.get("show_ship_panel", False))
         self.settings_calibration_button = None
         self.settings_calibration_progress = None
         self._settings_restore_click_through = None
@@ -2354,13 +2551,15 @@ class FlightVectorHUD:
                 self.root.update_idletasks()
                 self.taskbar_style_applied = apply_windows_taskbar_style(
                     self.root.winfo_id(), opacity=self.settings["alpha"],
-                    click_through=self.click_through,
+                    click_through=self.click_through, taskbar_window=True,
                 )
                 if not self.taskbar_style_applied:
                     self.window_style_error = "Win32 taskbar/layered style setup failed"
             except Exception as exc:
                 self.taskbar_style_applied = False
                 self.window_style_error = f"{type(exc).__name__}: {exc}"
+        if self.ship_panel_enabled:
+            self._create_ship_panel_window()
         self.worker.start()
         # Paint immediately once the object is fully initialized, then keep 30 Hz.
         self._draw()
@@ -2434,7 +2633,7 @@ class FlightVectorHUD:
         try:
             self.taskbar_style_applied = apply_windows_taskbar_style(
                 self.root.winfo_id(), opacity=self.settings["alpha"],
-                click_through=self.click_through,
+                click_through=self.click_through, taskbar_window=True,
             )
             if not self.taskbar_style_applied:
                 self.window_style_error = "Win32 taskbar/layered style refresh failed"
@@ -2462,12 +2661,19 @@ class FlightVectorHUD:
             if self.root.state() in ("iconic", "withdrawn"):
                 self.root.deiconify()
                 self.root.attributes("-topmost", True)
+                ship_window = getattr(self, "ship_window", None)
+                if ship_window is not None:
+                    ship_window.deiconify()
+                    ship_window.attributes("-topmost", True)
                 try:
                     self.root.lift()
                 except tk.TclError:
                     pass
             else:
                 self.root.iconify()
+                ship_window = getattr(self, "ship_window", None)
+                if ship_window is not None:
+                    ship_window.iconify()
         except tk.TclError:
             pass
 
@@ -2589,6 +2795,25 @@ class FlightVectorHUD:
             )
 
         if not self.latest_vector.get("valid", False):
+            if not self.estimator.zero_bias_ready:
+                self.last_alignment_status = "CAPTURING_ZERO_BIAS"
+                self.last_alignment_time = now
+                self.last_alignment_sample_age = sample_age
+                self.last_alignment_speed = sample_speed
+                self.last_alignment_detail = "stationary zero-bias capture started; velocity tracking is not active yet"
+                self._set_lifecycle(
+                    vector_state="CAPTURING_ZERO_BIAS",
+                    detail="F10 accepted at rest; collecting one-second stationary acceleration baseline",
+                )
+                self.status = "СБОР НУЛЕВОГО СМЕЩЕНИЯ • НЕ ТРОГАЙ ТЯГУ"
+                self._show_toast(
+                    "СБОР НУЛЕВОГО СМЕЩЕНИЯ",
+                    "Оставь корабль почти неподвижным на 1 секунду. Не нажимай тягу и не вращай корабль. После этого HUD начнёт отслеживать скорость автоматически.",
+                    self.ACCENT2,
+                    3500,
+                )
+                self._draw()
+                return True
             self.estimator.reset()
             return reject(
                 "РАСЧЁТЧИК НЕ ВЕРНУЛ ДОПУСТИМЫЙ ВЕКТОР",
@@ -2891,7 +3116,14 @@ class FlightVectorHUD:
         if self.click_through or not self.drag_origin:
             return
         sx, sy, wx, wy = self.drag_origin
-        self.root.geometry(f"+{wx + event.x_root - sx}+{wy + event.y_root - sy}")
+        new_x = wx + event.x_root - sx
+        new_y = wy + event.y_root - sy
+        self.root.geometry(f"+{new_x}+{new_y}")
+        if self.ship_window is not None:
+            try:
+                self.ship_window.geometry(f"+{new_x + 528}+{new_y}")
+            except tk.TclError:
+                pass
 
     def _drag_stop(self, event):
         was_dragging = self.drag_origin is not None
@@ -2935,6 +3167,9 @@ class FlightVectorHUD:
                             missing_state = "INVALID" if self.calibration_state == "INVALID" else "MISSING"
                             self._set_lifecycle(calibration_state=missing_state, vector_state="BLOCKED_CALIBRATION",
                                                 detail="live sample received without a valid calibration")
+                        elif not self.estimator.zero_bias_ready:
+                            self._set_lifecycle(calibration_state="SAVED", vector_state="CAPTURING_ZERO_BIAS",
+                                                detail=str(self.latest_vector.get("state", "capturing stationary acceleration baseline")))
                         elif self.latest_vector.get("valid", False):
                             self._set_lifecycle(calibration_state="SAVED", vector_state="ACTIVE",
                                                 detail="estimator produced a valid local velocity vector")
@@ -3002,8 +3237,14 @@ class FlightVectorHUD:
                         f"UI rate: {self.ui_hz:.2f} Hz",
                         f"UI last error: {self.ui_error or 'none'}",
                         f"Taskbar style applied: {self.taskbar_style_applied}",
+                        f"Main window borderless requested: True",
+                        f"Click-through requested: {self.click_through}",
                         f"Window style error: {self.window_style_error or 'none'}",
                         f"Window opacity: {self.settings.get('alpha', DEFAULT_SETTINGS['alpha'])}",
+                        f"Ship panel enabled: {self.ship_panel_enabled}",
+                        f"Zero bias ready: {self.estimator.zero_bias_ready}",
+                        f"Zero bias state: {self.estimator.zero_bias_state}",
+                        f"Zero bias world m/s2: {self.estimator.zero_bias_world_mps2}",
                         f"Worker alive: {self.worker.is_alive()}",
                         f"Worker samples: {self.worker.sample_count}",
                         f"Worker loops: {self.worker.iteration_count}",
@@ -3054,9 +3295,10 @@ class FlightVectorHUD:
                 except tk.TclError:
                     pass
 
-    def _draw_text(self, x, y, text, fill=None, size=10, anchor="center", weight="normal"):
-        self.canvas.create_text(x, y, text=text, fill=fill or self.TEXT,
-                                font=("Segoe UI", size, weight), anchor=anchor)
+    def _draw_text(self, x, y, text, fill=None, size=10, anchor="center", weight="normal", canvas=None):
+        target = canvas if canvas is not None else self.canvas
+        target.create_text(x, y, text=text, fill=fill or self.TEXT,
+                           font=("Segoe UI", size, weight), anchor=anchor)
 
     def _draw_panel(self, x, y, w, h, title, x_name, y_name, vx, vy, x_value, y_value,
                     range_speed, subtitle):
@@ -3269,22 +3511,22 @@ class FlightVectorHUD:
             return known[key]
         return key.replace("_", " ").replace("-", " ").upper()
 
-    def _draw_ship_panel(self, x, y, w, h, state):
-        c = self.canvas
+    def _draw_ship_panel(self, x, y, w, h, state, canvas=None):
+        c = canvas if canvas is not None else self.canvas
         c.create_rectangle(x, y, x + w, y + h, fill=self.PANEL, outline=self.PANEL_EDGE, width=1)
-        self._draw_text(x + 10, y + 13, "КОРАБЛЬ / ТТХ", self.TEXT, 9, "w", "bold")
+        self._draw_text(x + 10, y + 13, "КОРАБЛЬ / ТТХ", self.TEXT, 9, "w", "bold", canvas=c)
         if not state or not state.get("ship"):
-            self._draw_text(x + 10, y + 58, "ОЖИДАНИЕ JOURNAL LOADOUT", self.WARN, 8, "w", "bold")
-            self._draw_text(x + 10, y + 78, "Вектор доступен после чтения телеметрии", self.MUTED, 7, "w")
-            self._draw_pips_panel(x, y + 146, w, state or {})
+            self._draw_text(x + 10, y + 58, "ОЖИДАНИЕ JOURNAL LOADOUT", self.WARN, 8, "w", "bold", canvas=c)
+            self._draw_text(x + 10, y + 78, "Вектор доступен после чтения телеметрии", self.MUTED, 7, "w", canvas=c)
+            self._draw_pips_panel(x, y + 146, w, state or {}, canvas=c)
             return
 
-        self._draw_text(x + 10, y + 38, self._ship_display_name(state.get("ship")), self.ACCENT2, 10, "w", "bold")
+        self._draw_text(x + 10, y + 38, self._ship_display_name(state.get("ship")), self.ACCENT2, 10, "w", "bold", canvas=c)
         ship_name = state.get("ship_name") or "без имени"
         ident = state.get("ship_ident") or "без ID"
         self._draw_text(x + 10, y + 54,
                         f"{ship_name}  •  {ident}  •  #{state.get('ship_id') or '—'}",
-                        self.MUTED, 7, "w")
+                        self.MUTED, 7, "w", canvas=c)
 
         mass = state.get("current_mass_t")
         fuel = state.get("fuel_main_t")
@@ -3294,7 +3536,7 @@ class FlightVectorHUD:
         if fuel is not None: stats.append(f"ТОПЛИВО {fuel:.1f} т")
         if cargo is not None: stats.append(f"ГРУЗ {cargo:.0f} т")
         self._draw_text(x + 10, y + 82, "   |   ".join(stats) if stats else "ТТХ ожидают Status.json",
-                        self.TEXT, 6, "w", "bold")
+                        self.TEXT, 6, "w", "bold", canvas=c)
 
         engine = state.get("engine") or {}
         engine_label = str(engine.get("blueprint") or "штатные двигатели")
@@ -3305,10 +3547,10 @@ class FlightVectorHUD:
             modifiers.append(f"OPT {engine['optimal_mass_t']:.0f} т")
         if engine.get("performance_pct") is not None:
             modifiers.append(f"PERF {engine['performance_pct']:.0f}%")
-        self._draw_text(x + 10, y + 108, "ДВИГАТЕЛИ", self.MUTED, 6, "w", "bold")
+        self._draw_text(x + 10, y + 108, "ДВИГАТЕЛИ", self.MUTED, 6, "w", "bold", canvas=c)
         self._draw_text(x + 10, y + 123, engine_label[:26] + ("  " + " / ".join(modifiers) if modifiers else ""),
-                        self.ACCENT2, 6, "w")
-        self._draw_pips_panel(x, y + 145, w, state)
+                        self.ACCENT2, 6, "w", canvas=c)
+        self._draw_pips_panel(x, y + 145, w, state, canvas=c)
 
         profile = state.get("profile_key") or "FID/ShipID —"
         fingerprint = (state.get("mobility_fingerprint") or "")[:8]
@@ -3318,11 +3560,11 @@ class FlightVectorHUD:
             profile_status, profile_color = "НУЖНА КАЛИБРОВКА", self.WARN
         self._draw_text(x + 10, y + h - 12,
                         f"{profile}  /  FIT {fingerprint or '—'}  /  {profile_status}",
-                        profile_color, 6, "w", "bold")
+                        profile_color, 6, "w", "bold", canvas=c)
 
-    def _draw_pips_panel(self, x, y, w, state):
+    def _draw_pips_panel(self, x, y, w, state, canvas=None):
         """Show all three live distributor pips from Status.json, not ENG alone."""
-        c = self.canvas
+        c = canvas if canvas is not None else self.canvas
         pips = [
             ("SYS", state.get("sys_pips"), "#69c9ff"),
             ("ENG", state.get("eng_pips"), self.ACCENT),
@@ -3333,20 +3575,84 @@ class FlightVectorHUD:
         for i, (label, value, color) in enumerate(pips):
             left = x + 10 + i * (cell_w + gap)
             shown = f"{value:.1f}" if value is not None else "—"
-            self._draw_text(left, y + 7, f"{label} {shown}/4", color, 7, "w", "bold")
+            self._draw_text(left, y + 7, f"{label} {shown}/4", color, 7, "w", "bold", canvas=c)
             bar_y = y + 20
             c.create_rectangle(left, bar_y, left + cell_w, bar_y + 6, fill="#1c3143", outline="")
             if value is not None:
                 fill_w = cell_w * max(0.0, min(1.0, float(value) / 4.0))
                 c.create_rectangle(left, bar_y, left + fill_w, bar_y + 6, fill=color, outline="")
 
+    def _create_ship_panel_window(self):
+        """Create the optional, mouse-transparent ship/loadout information window."""
+        if self.ship_window is not None:
+            try:
+                if self.ship_window.winfo_exists():
+                    self.ship_window.deiconify()
+                    return
+            except tk.TclError:
+                self.ship_window = None
+        win = tk.Toplevel(self.root)
+        win.title(f"{APP_NAME} — ТТХ корабля")
+        win.overrideredirect(True)
+        win.resizable(False, False)
+        win.geometry(f"300x240+{self.root.winfo_x() + 528}+{self.root.winfo_y()}")
+        win.attributes("-topmost", True)
+        win.configure(bg=self.BG)
+        canvas = tk.Canvas(win, width=300, height=240, bg=self.BG,
+                           highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
+        self.ship_window = win
+        self.ship_canvas = canvas
+        if os.name == "nt":
+            try:
+                win.update_idletasks()
+                apply_windows_taskbar_style(
+                    win.winfo_id(), opacity=self.settings["alpha"],
+                    click_through=True, taskbar_window=False,
+                )
+            except Exception:
+                pass
+        win.protocol("WM_DELETE_WINDOW", lambda: self._set_ship_panel_enabled(False))
+        self._draw_ship_overlay()
+
+    def _destroy_ship_panel_window(self):
+        win = self.ship_window
+        self.ship_window = None
+        self.ship_canvas = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def _set_ship_panel_enabled(self, enabled):
+        self.ship_panel_enabled = bool(enabled)
+        self.settings["show_ship_panel"] = self.ship_panel_enabled
+        if self.ship_panel_enabled:
+            self._create_ship_panel_window()
+        else:
+            self._destroy_ship_panel_window()
+        self._draw()
+
+    def _draw_ship_overlay(self):
+        canvas = self.ship_canvas
+        if canvas is None or self.ship_window is None:
+            return
+        try:
+            if not self.ship_window.winfo_exists():
+                return
+            canvas.delete("all")
+            self._draw_ship_panel(0, 0, 300, 240, self.ship_context, canvas=canvas)
+        except tk.TclError:
+            pass
+
     def _draw(self):
         if self._closed:
             return
         c = self.canvas
         c.delete("all")
-        c.create_rectangle(0, 0, 800, 310, fill=self.BG, outline=self.PANEL_EDGE, width=1)
-        c.create_rectangle(0, 0, 800, 36, fill="#0b1a2a", outline="")
+        c.create_rectangle(0, 0, 520, 310, fill=self.BG, outline=self.PANEL_EDGE, width=1)
+        c.create_rectangle(0, 0, 520, 36, fill="#0b1a2a", outline="")
         mode_tag = "  •  DEMO" if self.demo else ""
         self._draw_text(12, 11, f"ED / FLIGHT VECTOR  •  {APP_VERSION}{mode_tag}", self.TEXT, 9, "w", "bold")
         self._draw_text(12, 26, "LIVE TELEMETRY  •  BODY-RELATIVE VELOCITY ESTIMATE  •  RAW ACCEL INPUTS", self.MUTED, 6, "w")
@@ -3382,8 +3688,8 @@ class FlightVectorHUD:
             connection_color = "#ff7777"
         else:
             connection_text, connection_color = "WAITING FOR ELITE DANGEROUS", self.WARN
-        c.create_oval(584, 7, 592, 15, fill=connection_color, outline="")
-        self._draw_text(780, 11, connection_text[:48], connection_color, 7, "e", "bold")
+        c.create_oval(390, 7, 398, 15, fill=connection_color, outline="")
+        self._draw_text(508, 11, connection_text[:26], connection_color, 6, "e", "bold")
 
         speed = sample.speed if sample is not None else None
         vector_valid = (
@@ -3396,6 +3702,8 @@ class FlightVectorHUD:
         if self.worker.calibration_active:
             count, duration = self.worker.calibration_progress()
             vector_status = f"КАЛИБРОВКА {duration:.0f}с / {count} ИЗМЕРЕНИЙ"
+        elif self.estimator.calibrated and not self.estimator.zero_bias_ready:
+            vector_status = self.estimator.direction_state
         elif self.calibration_state != "SAVED":
             vector_status = "ВХОДНЫЕ ДАННЫЕ LIVE  •  НУЖНА КАЛИБРОВКА ВЕКТОРА" if live else "ОЖИДАНИЕ LIVE-ТЕЛЕМЕТРИИ ДЛЯ КАЛИБРОВКИ"
         elif not live or not worker_alive:
@@ -3407,18 +3715,17 @@ class FlightVectorHUD:
             vector_status = f"ВЕКТОР СКОРОСТИ ACTIVE  •  МОДУЛЬ OK {self.latest_vector.get('speed_fit_pct', self.latest_vector.get('confidence', 0)):.0f}%"
         speed_line = (f"GAME {speed:.1f} m/s  •  VECTOR {vector_speed:.1f} m/s" if speed is not None and vector_speed is not None
                       else (f"GAME {speed:.1f} m/s  •  VECTOR —" if speed is not None else "GAME —  •  VECTOR —"))
-        self._draw_text(780, 26, f"{vector_status[:39]}   |   {speed_line}", self.TEXT, 6, "e", "bold")
+        self._draw_text(508, 26, f"{vector_status[:27]} | {speed_line}", self.TEXT, 5, "e", "bold")
 
         body_y, body_h = 44, 250
         # The cone consumes only the explicitly named BODY-FRAME VELOCITY.
         # Raw Sway/Heave/Surge acceleration channels are displayed separately
         # below and can never be used as the cone input by this render path.
         cone_velocity = velocity_cone_input(self.latest_vector) if vector_valid else None
-        self._draw_vector_view(10, body_y, 490, body_h, cone_velocity,
+        self._draw_vector_view(10, body_y, 500, body_h, cone_velocity,
                                cone_velocity is not None)
-        self._draw_ship_panel(510, body_y, 280, body_h, self.ship_context)
 
-        c.create_rectangle(10, 300, 790, 307, fill="#0b1a2a", outline=self.PANEL_EDGE, width=1)
+        c.create_rectangle(10, 300, 510, 307, fill="#0b1a2a", outline=self.PANEL_EDGE, width=1)
         footer_diag = f"RX {rx_count}  •  Δ {self.worker.value_change_count}  •  UI {self.ui_hz:.0f} Hz  •  LOOP {'OK' if worker_alive else 'STOP'}"
         if self.ui_error and time.monotonic() - self.ui_last_error_time < 8.0:
             footer_diag += f"  •  {self.ui_error[:70]}"
@@ -3426,13 +3733,14 @@ class FlightVectorHUD:
             footer_diag += f"  •  {self.worker.last_worker_error[:70]}"
         self._draw_text(16, 304, footer_diag, self.WARN if (self.ui_error or self.worker.last_worker_error or not worker_alive) else self.MUTED, 5, "w")
         mode = "CLICK-THROUGH ON" if self.click_through else "CLICK-THROUGH OFF"
-        self._draw_text(784, 304, mode, self.ACCENT if self.click_through else self.WARN, 5, "e", "bold")
+        self._draw_text(505, 304, mode, self.ACCENT if self.click_through else self.WARN, 5, "e", "bold")
 
         if not self.click_through:
-            c.create_rectangle(738, 3, 770, 31, fill="#13283b", outline="#31516b")
-            self._draw_text(754, 17, "SET", self.ACCENT2, 7, weight="bold")
-            c.create_rectangle(774, 3, 796, 31, fill="#13283b", outline="#31516b")
-            self._draw_text(785, 17, "×", self.TEXT, 10, weight="bold")
+            c.create_rectangle(448, 3, 474, 31, fill="#13283b", outline="#31516b")
+            self._draw_text(461, 17, "SET", self.ACCENT2, 7, weight="bold")
+            c.create_rectangle(478, 3, 504, 31, fill="#13283b", outline="#31516b")
+            self._draw_text(491, 17, "×", self.TEXT, 10, weight="bold")
+        self._draw_ship_overlay()
 
     def open_settings(self):
         # Settings must be reachable even while the overlay is click-through.
@@ -3507,11 +3815,11 @@ class FlightVectorHUD:
                  font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
         tk.Label(
             win,
-            text=("0.7.11: центральный 3D-конус получает только оценённый вектор СКОРОСТИ относительно корпуса. "
-                  "Sway/Heave/Surge используются как ускорения и интегрируются во времени — они не подаются в конус напрямую. "
-                  "Speed сверяет только модуль, а Pitch/Roll/Yaw задают ориентацию корпуса. "
-                  "Если HUD запущен уже в полёте без накопленной истории, направление неизвестно: начни отслеживание почти с нулевой скорости. "
-                  "F10 не переориентирует активный вектор по носу и сохраняет текущую инерционную оценку."),
+            text=("0.7.12: 3D-конус показывает оценку скорости относительно корпуса. "
+                  "Перед стартом HUD собирает 1 секунду нулевого смещения G-force при скорости до 0,5 м/с: не нажимай тягу и не вращай корабль. "
+                  "Потом Sway/Heave/Surge изменяют мировой вектор скорости, а P/R/Y переводят его в оси корпуса. "
+                  "Окно без рамки и не должно принимать мышь; настройки открываются Ctrl+Shift+F7. "
+                  "ТТХ корабля вынесены в отдельное окно и включаются ниже."),
             bg=self.BG, fg=self.MUTED, justify="left", wraplength=460,
             font=("Segoe UI", 9),
         ).pack(anchor="w", padx=18, pady=(0, 10))
@@ -3604,6 +3912,18 @@ class FlightVectorHUD:
 
         add_slider("Непрозрачность окна (выше = чётче)", alpha_var, 0.70, 1.0, 0.01)
 
+        ship_panel_var = tk.BooleanVar(value=self.ship_panel_enabled)
+        ship_panel_row = tk.Frame(win, bg="#0b1a2a", highlightbackground=self.PANEL_EDGE, highlightthickness=1)
+        ship_panel_row.pack(fill="x", padx=18, pady=(8, 4))
+        tk.Checkbutton(
+            ship_panel_row,
+            text="Показывать отдельное окно «Корабль / ТТХ»",
+            variable=ship_panel_var,
+            bg="#0b1a2a", fg=self.TEXT, selectcolor="#17334a",
+            activebackground="#0b1a2a", activeforeground=self.ACCENT,
+            font=("Segoe UI", 9), anchor="w",
+        ).pack(anchor="w", padx=10, pady=8)
+
         def import_xml():
             path = filedialog.askopenfilename(parent=win, title="Выберите XML с offsets",
                                               filetypes=[("XML offsets", "*.xml"), ("Все файлы", "*.*")])
@@ -3624,6 +3944,7 @@ class FlightVectorHUD:
 
         def save_close():
             self.settings["alpha"] = float(alpha_var.get())
+            self.settings["show_ship_panel"] = bool(ship_panel_var.get())
             selected_unit = rotation_unit_var.get()
             if selected_unit not in ("radians", "degrees"):
                 selected_unit = "radians"
@@ -3642,8 +3963,12 @@ class FlightVectorHUD:
                 self._set_lifecycle(vector_state="NEEDS_ALIGNMENT" if self.estimator.calibrated else "BLOCKED_CALIBRATION",
                                     detail=f"rotation units changed to {selected_unit}; vector reset, calibration retained")
             self.settings["alpha"] = normalize_window_opacity(self.settings["alpha"])
+            self._set_ship_panel_enabled(self.settings["show_ship_panel"])
             if os.name == "nt":
                 self._apply_click_through()
+                if self.ship_window is not None:
+                    apply_windows_taskbar_style(self.ship_window.winfo_id(), opacity=self.settings["alpha"],
+                                                click_through=True, taskbar_window=False)
             else:
                 try:
                     self.root.attributes("-alpha", self.settings["alpha"])
@@ -3666,6 +3991,7 @@ class FlightVectorHUD:
         self.settings["click_through"] = bool(restore_click) if restore_click is not None else self.click_through
         save_json(SETTINGS_FILE, self.settings)
         self.worker.stop()
+        self._destroy_ship_panel_window()
         if getattr(self, "vector_diagnostics_logger", None) is not None:
             self.vector_diagnostics_logger.close()
         self._hotkey_stop.set()

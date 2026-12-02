@@ -1,0 +1,38 @@
+ED Flight Vector HUD 0.7.12 — Test report
+Date: 2026-12-02
+
+AUTOMATED TESTS
+Command: python -m unittest discover -s tests -v
+Result: PASS — 82 tests.
+
+Coverage includes:
+- inertial velocity versus acceleration input separation;
+- acceleration integration and scalar Speed magnitude correction;
+- braking does not immediately reverse velocity;
+- velocity reverses only after integrated braking reaches zero;
+- orientation transforms world velocity into body XYZ;
+- matrix orthogonality and determinant;
+- stationary zero-bias capture, reset on motion/attitude changes/telemetry gaps;
+- F10 preserves active inertial vector and does not infer a moving direction from the nose;
+- borderless Win32 style request, click-through/no-activate flags, top-level HWND resolution;
+- ship TTX panel defaults OFF and has no separate taskbar button.
+
+PYTHON VALIDATION
+- py_compile ed_flightvector_hud.py: PASS
+- py_compile ship_state.py: PASS
+
+GUI SMOKE TEST
+Command: xvfb-run -a python gui_smoke_0712.py
+Result: PASS
+- main window: 520 x 310
+- Tk overrideredirect(): True
+- optional ship panel create/destroy: PASS
+- UI rate observed: 29.6 Hz (41 ticks during smoke run)
+- telemetry worker alive before close: True
+- UI errors: none
+
+IMPORTANT LIMITATIONS
+- Xvfb/Linux cannot verify Windows Explorer taskbar behavior, Win32 layered-window hit-testing, true mouse pass-through, or no-activate behavior over Elite Dangerous.
+- Synthetic telemetry tests do not prove that the stationary world-bias model matches Elite Dangerous in a live session.
+- The current velocity direction remains an estimate reconstructed from acceleration history and ship attitude; the current memory pointer set does not supply direct XYZ velocity.
+- No Windows EXE was built or tested in this environment. The archive is source code; use build_windows.bat or GitHub Actions on Windows.

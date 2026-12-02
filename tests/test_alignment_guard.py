@@ -96,13 +96,28 @@ class AlignmentGuardTests(unittest.TestCase):
         )
         app = self.make_app(sample)
         self.assertTrue(app.reset_vector())
-        self.assertEqual(app.last_alignment_status, "SUCCESS")
-        self.assertTrue(app.latest_vector["valid"])
-        self.assertEqual(app.latest_vector["velocity_body_mps"], [0.0, 0.0, 0.0])
-        self.assertAlmostEqual(app.latest_vector["vector_speed"], 0.0, places=6)
-        self.assertEqual(app.vector_state, "ACTIVE")
-        self.assertEqual(app.toasts[-1][0], "ОТСЛЕЖИВАНИЕ ЗАПУЩЕНО")
-        self.assertTrue(any(event == "MANUAL_ALIGNMENT_SUCCESS" for event, _ in app.state_log.events))
+        self.assertEqual(app.last_alignment_status, "CAPTURING_ZERO_BIAS")
+        self.assertFalse(app.latest_vector["valid"])
+        self.assertEqual(app.estimator.zero_bias_state, "CAPTURING")
+        self.assertEqual(app.vector_state, "CAPTURING_ZERO_BIAS")
+        self.assertEqual(app.toasts[-1][0], "СБОР НУЛЕВОГО СМЕЩЕНИЯ")
+
+        # A full quiet one-second window is required before velocity tracking
+        # is reported as active. Do not label the first sample as SUCCESS.
+        result = None
+        for index in range(1, 22):
+            settled = module.TelemetrySample(
+                speed=0.1, sway=0.0, heave=0.0, surge=0.0,
+                pitch=0.0, roll=0.0, yaw=0.0,
+                timestamp=sample.timestamp + index * 0.05,
+            )
+            result = app.estimator.update(settled)
+        self.assertTrue(app.estimator.zero_bias_ready)
+        self.assertEqual(app.estimator.zero_bias_state, "READY")
+        self.assertIsNotNone(result)
+        self.assertTrue(result["valid"])
+        self.assertAlmostEqual(result["vector_speed"], 0.0, places=6)
+        self.assertEqual(result["velocity_body_mps"], [0.0, 0.0, 0.0])
 
     def test_alignment_rejects_moving_ship_when_direction_is_unknown(self):
         sample = module.TelemetrySample(
