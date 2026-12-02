@@ -1,7 +1,6 @@
 ED Flight Vector HUD
-Version: 0.7.8-VECTOR-DIAGNOSTICS
+Version: 0.7.9-3D-VELOCITY-CONE
 Build target: Windows 10/11 x64
 Telemetry source: read-only EliteDangerous64.exe process memory + local Journal/Status files
 
-0.7.8 records per-sample vector math, Euler-angle deltas/rates, matrix convention, and both world/body velocity frames.
-This remains a diagnostic build: exact game Euler order/signs require validation against live in-game data.
+0.7.9 renders the body-frame velocity as a 3D cone from a fixed cockpit view. +Z displays the base, lateral motion displays the side, and -Z displays the apex. Per-sample diagnostics now record the normalized cone axis and view mode.

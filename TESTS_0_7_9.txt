@@ -1,0 +1,15 @@
+ED Flight Vector HUD 0.7.9 — TEST REPORT
+
+Automated tests: 63/63 PASS
+- Previous 0.7.8 tests preserved.
+- 12 new 3D-cone tests: forward/base, lateral/side, reverse/apex, vertical projection, negative lateral projection, oblique projection, zero/invalid/non-finite vector handling, base-ring orthogonality, body-frame yaw-to-view mapping, diagnostic cone-axis recording, CSV cone mode recording, ship-label fallback.
+
+Python syntax compile: PASS
+Tkinter GUI smoke in Linux/Xvfb: PASS
+- Window created and destroyed cleanly.
+- 3D cone drawn with synthetic telemetry.
+- Mode montage: CONE_MODES_PREVIEW.png (+Z base, +X side, -Z apex, oblique)
+
+Live Windows / Elite Dangerous test: NOT PERFORMED in this environment. The user's 0.7.8 CSV was analysed; the new 0.7.9 cone has not yet been confirmed inside Elite Dangerous on Windows.
+
+Important: 3D geometry is a projection of the estimated local velocity vector. It does not read an official Frontier velocity vector. The direction estimate remains based on calibrated body acceleration integration and scalar Speed constraint.

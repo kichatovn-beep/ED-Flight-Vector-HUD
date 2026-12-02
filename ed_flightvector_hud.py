@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.8-VECTOR-DIAGNOSTICS"
+APP_VERSION = "0.7.9-3D-VELOCITY-CONE"
 ROTATION_MODEL_ID = "R_yaw_Y @ R_pitch_X @ R_roll_Z; body_to_world"
 BODY_FRAME_CONVENTION = "X=right;Y=up;Z=forward"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
@@ -781,6 +781,120 @@ def _norm3(v):
     return math.sqrt(sum(x * x for x in v))
 
 
+def _dot3(a, b):
+    return sum(float(a[i]) * float(b[i]) for i in range(3))
+
+
+def _cross3(a, b):
+    return [
+        float(a[1]) * float(b[2]) - float(a[2]) * float(b[1]),
+        float(a[2]) * float(b[0]) - float(a[0]) * float(b[2]),
+        float(a[0]) * float(b[1]) - float(a[1]) * float(b[0]),
+    ]
+
+
+def _unit3(v):
+    magnitude = _norm3(v)
+    if magnitude <= 1e-9:
+        return None
+    return [float(component) / magnitude for component in v]
+
+
+def velocity_cone_geometry(vector, center=(0.0, 0.0), *, base_radius=18.0,
+                           length=42.0, segments=24, focal_length=145.0,
+                           camera_distance=150.0):
+    """Project a solid velocity cone from a fixed cockpit camera.
+
+    Body axes are X=right, Y=up, Z=forward. The virtual camera sits behind
+    the ship at negative Z and looks toward +Z. The cone base is at the ship
+    reference point; its apex points along the body-frame velocity vector.
+    Therefore +Z presents the base, a lateral vector presents the side, and
+    -Z presents the apex.
+    """
+    if vector is None:
+        return None
+    try:
+        if len(vector) != 3:
+            return None
+        vector = [float(component) for component in vector]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(math.isfinite(component) for component in vector):
+        return None
+    axis = _unit3(vector)
+    magnitude = _norm3(vector)
+    if axis is None or not math.isfinite(magnitude) or magnitude < 0.5:
+        return None
+
+    # Build a stable orthonormal ring basis perpendicular to the cone axis.
+    reference = [0.0, 1.0, 0.0] if abs(axis[1]) < 0.90 else [1.0, 0.0, 0.0]
+    u = _unit3(_cross3(reference, axis))
+    if u is None:
+        return None
+    v = _cross3(axis, u)
+
+    base_points_3d = []
+    for index in range(max(8, int(segments))):
+        angle = (2.0 * math.pi * index) / max(8, int(segments))
+        base_points_3d.append([
+            base_radius * (u[i] * math.cos(angle) + v[i] * math.sin(angle))
+            for i in range(3)
+        ])
+    apex_3d = [axis[i] * length for i in range(3)]
+
+    cx, cy = map(float, center)
+
+    def project(point):
+        denominator = max(camera_distance * 0.25, camera_distance + point[2])
+        scale = focal_length / denominator
+        return (cx + point[0] * scale, cy - point[1] * scale)
+
+    base_points_2d = [project(point) for point in base_points_3d]
+    apex_2d = project(apex_3d)
+
+    # Visible side facets: camera is on the -Z side, so outward normals
+    # facing negative Z are the front-facing surfaces.
+    faces = []
+    for index in range(len(base_points_3d)):
+        p1 = base_points_3d[index]
+        p2 = base_points_3d[(index + 1) % len(base_points_3d)]
+        edge1 = [p1[i] - apex_3d[i] for i in range(3)]
+        edge2 = [p2[i] - apex_3d[i] for i in range(3)]
+        normal = _cross3(edge1, edge2)
+        if normal[2] < -1e-8:
+            avg_depth = (apex_3d[2] + p1[2] + p2[2]) / 3.0
+            faces.append({
+                "index": index,
+                "points": (apex_2d, base_points_2d[index], base_points_2d[(index + 1) % len(base_points_2d)]),
+                "depth": avg_depth,
+                "normal": tuple(normal),
+            })
+    # Draw far facets first and the near facets last.
+    faces.sort(key=lambda face: face["depth"], reverse=True)
+
+    if axis[2] >= 0.92:
+        view_mode = "BASE"
+    elif axis[2] <= -0.92:
+        view_mode = "APEX"
+    elif abs(axis[2]) <= 0.25:
+        view_mode = "SIDE"
+    else:
+        view_mode = "OBLIQUE"
+
+    return {
+        "axis": tuple(axis),
+        "magnitude": magnitude,
+        "base_points_3d": tuple(tuple(point) for point in base_points_3d),
+        "base_points_2d": tuple(base_points_2d),
+        "apex_3d": tuple(apex_3d),
+        "apex_2d": apex_2d,
+        "faces": tuple(faces),
+        "base_visible": axis[2] > 1e-6,
+        "apex_visible": axis[2] <= 1e-6,
+        "view_mode": view_mode,
+    }
+
+
 def rotation_unit_from_settings(settings: dict) -> str:
     """Keep an explicit 0.7.2 unit choice; legacy 0.7.1 defaults to radians."""
     unit = settings.get("rotation_unit")
@@ -1134,6 +1248,8 @@ class VectorEstimator:
             mat_vec(mat_transpose(matrix), world_velocity)
             if world_velocity is not None else None
         )
+        cone_geometry = velocity_cone_geometry(local_velocity, center=(0.0, 0.0)) if local_velocity is not None else None
+        cone_axis = cone_geometry.get("axis") if cone_geometry else None
         p_deg, r_deg, y_deg = attitude_degrees(sample, self.angles_degrees)
         angle_deltas = (None, None, None)
         angle_rates = (None, None, None)
@@ -1173,6 +1289,8 @@ class VectorEstimator:
             "world_velocity": world_velocity,
             "body_velocity": local_velocity,
             "body_velocity_speed": _norm3(local_velocity) if local_velocity is not None else None,
+            "cone_axis_body": list(cone_axis) if cone_axis is not None else None,
+            "cone_view_mode": cone_geometry.get("view_mode", "NO_VECTOR") if cone_geometry else "NO_VECTOR",
             "speed_magnitude_error_mps": (
                 abs(_norm3(local_velocity) - sample.speed) if local_velocity is not None else None
             ),
@@ -1435,6 +1553,7 @@ class VectorDiagnosticsCsvLogger:
         "world_vx_pre_constraint_mps", "world_vy_pre_constraint_mps",
         "world_vz_pre_constraint_mps", "world_vx_mps", "world_vy_mps", "world_vz_mps",
         "body_vx_mps", "body_vy_mps", "body_vz_mps",
+        "cone_axis_x", "cone_axis_y", "cone_axis_z",
     ]
     FIELDS = [
         "timestamp_local", "elapsed_s", "event", "sample_monotonic_s", "dt_s",
@@ -1447,7 +1566,7 @@ class VectorDiagnosticsCsvLogger:
         *MATRIX_FIELDS, "matrix_orthogonality_error", "matrix_determinant",
         *VECTOR_FIELDS,
         "predicted_speed_pre_constraint_mps", "speed_constraint_scale",
-        "body_velocity_speed_mps", "speed_magnitude_error_mps",
+        "body_velocity_speed_mps", "cone_view_mode", "speed_magnitude_error_mps",
         "speed_fit_error_pct_pre_constraint", "speed_fit_pct",
         "alignment_count", "alignment_timestamp", "alignment_speed_mps",
         "estimator_valid", "estimator_state", "cal_surge_forward", "cal_surge_reverse",
@@ -1513,6 +1632,7 @@ class VectorDiagnosticsCsvLogger:
             "predicted_speed_pre_constraint_mps": diag.get("predicted_speed_pre_constraint", ""),
             "speed_constraint_scale": diag.get("speed_constraint_scale", ""),
             "body_velocity_speed_mps": diag.get("body_velocity_speed", ""),
+            "cone_view_mode": diag.get("cone_view_mode", ""),
             "speed_magnitude_error_mps": diag.get("speed_magnitude_error_mps", ""),
             "speed_fit_error_pct_pre_constraint": diag.get("speed_fit_error_pct_pre_constraint", ""),
             "speed_fit_pct": result.get("speed_fit_pct", diag.get("speed_fit_pct", "")),
@@ -1539,6 +1659,8 @@ class VectorDiagnosticsCsvLogger:
                          diag.get("world_velocity"))
         self._put_vector(row, ("body_vx_mps", "body_vy_mps", "body_vz_mps"),
                          diag.get("body_velocity"))
+        self._put_vector(row, ("cone_axis_x", "cone_axis_y", "cone_axis_z"),
+                         diag.get("cone_axis_body"))
         gains = estimator.calibration.get("gains_mps2_per_raw", {}) if estimator and estimator.calibrated else {}
         row["cal_surge_forward"] = gains.get("surge_forward", "")
         row["cal_surge_reverse"] = gains.get("surge_reverse", "")
@@ -2834,76 +2956,96 @@ class FlightVectorHUD:
                         color if valid else self.WARN, 7, "center", "bold")
 
     def _draw_vector_view(self, x, y, w, h, vector, valid):
-        """Live vector view plus independent raw telemetry monitor.
+        """Draw a 3D velocity cone in a fixed cockpit reference view.
 
-        The vector may be unavailable while a profile is missing, but live game
-        speed, translation inputs and attitude must remain visible regardless.
+        The camera looks along the ship's +Z axis. A forward velocity shows
+        the cone base, lateral drift shows its side, and reverse velocity shows
+        the apex. Axis values remain independent numerical readouts.
         """
         c = self.canvas
         c.create_rectangle(x, y, x + w, y + h, fill=self.PANEL, outline=self.PANEL_EDGE, width=1)
-        self._draw_text(x + 12, y + 13, "ВЕКТОР ДВИЖЕНИЯ", self.TEXT, 9, "w", "bold")
-        self._draw_text(x + w - 12, y + 13, "СКОРОСТЬ ПО ОСЯМ  •  м/с", self.MUTED, 7, "e")
+        self._draw_text(x + 12, y + 13, "3D ВЕКТОР ДВИЖЕНИЯ", self.TEXT, 9, "w", "bold")
+        self._draw_text(x + w - 12, y + 13, "ВИД ИЗ КАБИНЫ  •  +Z В ЭКРАН", self.MUTED, 7, "e")
 
-        cx, cy = x + w * 0.50, y + 91
-        radius = 52
-        basis = {
-            "X": (0.82, 0.42),
-            "Y": (0.00, -0.96),
-            "Z": (0.78, -0.48),
-        }
-        axis_colors = {"X": self.ACCENT2, "Y": "#b8a5ff", "Z": "#f4c66b"}
-        axis_names = {
-            "X": ("+X RIGHT", "−X LEFT"),
-            "Y": ("+Y UP", "−Y DOWN"),
-            "Z": ("+Z FORWARD", "−Z REVERSE"),
-        }
-        for axis, (bx, by) in basis.items():
-            ex, ey = cx + bx * radius, cy + by * radius
-            nx, ny = cx - bx * radius, cy - by * radius
-            color = axis_colors[axis]
-            c.create_line(nx, ny, ex, ey, fill="#355066", width=1,
-                          arrow="both", arrowshape=(5, 6, 3), dash=(2, 3))
-            self._draw_text(ex + (5 if bx >= 0 else -5), ey - 8,
-                            axis_names[axis][0], color, 6, "w" if bx >= 0 else "e", "bold")
-            self._draw_text(nx + (-5 if bx >= 0 else 5), ny + 7,
-                            axis_names[axis][1], self.MUTED, 6, "e" if bx >= 0 else "w")
-
-        c.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill=self.TEXT, outline="")
-
-        vx, vy, vz = vector
+        vx, vy, vz = vector if vector is not None else (None, None, None)
         values = {"X": vx, "Y": vy, "Z": vz}
-        badges = {
-            "X": (cx + radius * 1.07, cy + radius * 0.68, axis_colors["X"]),
-            "Y": (cx - radius * 0.72, cy - radius * 0.94, axis_colors["Y"]),
-            "Z": (cx + radius * 1.10, cy - radius * 0.94, axis_colors["Z"]),
-        }
-        for axis, (bx, by, color) in badges.items():
-            shown = f"{values[axis]:+.1f}" if valid and values[axis] is not None else "—"
-            label = f"{axis}  {shown}"
-            box_w, box_h = 70, 19
+        axis_colors = {"X": self.ACCENT2, "Y": "#b8a5ff", "Z": "#f4c66b"}
+        card_centers = {"X": x + 70, "Y": x + w * 0.50, "Z": x + w - 70}
+        for axis in ("X", "Y", "Z"):
+            color = axis_colors[axis]
+            shown = f"{values[axis]:+.1f} m/s" if valid and values[axis] is not None else "— m/s"
+            bx, by = card_centers[axis], y + 39
+            box_w, box_h = 92, 20
             c.create_rectangle(bx - box_w / 2, by - box_h / 2,
                                bx + box_w / 2, by + box_h / 2,
-                               fill="#071522", outline=color, width=1)
-            self._draw_text(bx, by, label, color if valid else self.WARN, 8, "center", "bold")
+                               fill="#071522", outline=color if valid else self.PANEL_EDGE, width=1)
+            self._draw_text(bx, by, f"{axis}  {shown}", color if valid else self.WARN,
+                            7, "center", "bold")
 
-        if valid and all(v is not None for v in (vx, vy, vz)):
-            total = max(1e-6, math.sqrt(vx * vx + vy * vy + vz * vz))
-            px = (basis["X"][0] * vx + basis["Y"][0] * vy + basis["Z"][0] * vz) / total * radius * 0.72
-            py = (basis["X"][1] * vx + basis["Y"][1] * vy + basis["Z"][1] * vz) / total * radius * 0.72
-            ex, ey = cx + px, cy + py
-            if total > 0.5:
-                c.create_line(cx, cy, ex, ey, fill=self.ACCENT, width=4,
-                              arrow=tk.LAST, arrowshape=(11, 13, 5), capstyle=tk.ROUND)
-                c.create_oval(ex - 4, ey - 4, ex + 4, ey + 4,
-                              fill=self.ACCENT, outline="#eafff8", width=1)
+        cx, cy = x + w * 0.50, y + 105
+        # Fixed cockpit reference axes: +X to the right, +Y upward, +Z into screen.
+        c.create_oval(cx - 43, cy - 36, cx + 43, cy + 36,
+                      outline="#20394c", width=1, dash=(2, 4))
+        c.create_line(cx - 57, cy, cx + 57, cy, fill="#294458", width=1, dash=(3, 4))
+        c.create_line(cx, cy - 44, cx, cy + 44, fill="#294458", width=1, dash=(3, 4))
+        self._draw_text(cx - 62, cy, "−X", self.MUTED, 6, "e")
+        self._draw_text(cx + 62, cy, "+X", self.ACCENT2, 6, "w")
+        self._draw_text(cx, cy - 47, "+Y", "#b8a5ff", 6, "center")
+        self._draw_text(cx, cy + 47, "−Y", self.MUTED, 6, "center")
+
+        geometry = velocity_cone_geometry(vector, center=(cx, cy)) if valid else None
+        if geometry is not None:
+            base2 = geometry["base_points_2d"]
+            apex2 = geometry["apex_2d"]
+
+            if geometry["base_visible"]:
+                # From the forward half-space the circular base occludes the tip.
+                flat = [coordinate for point in base2 for coordinate in point]
+                c.create_polygon(*flat, fill="#0c3948", outline="#5ce0b5", width=2)
+                c.create_oval(cx - 5, cy - 5, cx + 5, cy + 5,
+                              fill="#5ce0b5", outline="#d9fff3", width=1)
+            else:
+                # Side/rear view: draw only front-facing cone facets.
+                for face in geometry["faces"]:
+                    points = [coordinate for point in face["points"] for coordinate in point]
+                    normal_size = max(1e-9, _norm3(face["normal"]))
+                    nz = min(1.0, abs(face["normal"][2]) / normal_size)
+                    fill = "#12475a" if nz > 0.45 else "#0b2d40"
+                    c.create_polygon(*points, fill=fill, outline="#367d8b", width=1)
+
+                # Base rim and a few generators make the volume readable at a glance.
+                for index in range(len(base2)):
+                    next_index = (index + 1) % len(base2)
+                    c.create_line(*base2[index], *base2[next_index],
+                                  fill="#62cdbb", width=1)
+                count = len(base2)
+                for fraction in (0, count // 4, count // 2, 3 * count // 4):
+                    c.create_line(*apex2, *base2[fraction],
+                                  fill="#5ce0b5", width=1)
+                if geometry["apex_visible"]:
+                    c.create_oval(apex2[0] - 4, apex2[1] - 4,
+                                  apex2[0] + 4, apex2[1] + 4,
+                                  fill="#5ce0b5", outline="#eafff8", width=1)
+
+            # Draw the base boundary last so it stays crisp over the facets.
+            if geometry["base_visible"]:
+                for index in range(len(base2)):
+                    next_index = (index + 1) % len(base2)
+                    c.create_line(*base2[index], *base2[next_index],
+                                  fill="#80f3d0", width=1)
+
+            total = geometry["magnitude"]
             azimuth = math.degrees(math.atan2(vx, vz))
             elevation = math.degrees(math.asin(max(-1.0, min(1.0, vy / total))))
-            vec_line = f"ВЕКТОР {total:.1f} м/с  •  АЗИМУТ {azimuth:+.0f}°  •  УГОЛ {elevation:+.0f}°"
+            view_names = {"BASE": "ОСНОВАНИЕ", "SIDE": "СБОКУ", "APEX": "ВЕРШИНА", "OBLIQUE": "ПОД УГЛОМ"}
+            vec_line = (f"{total:.1f} м/с  •  AZ {azimuth:+.0f}°  •  EL {elevation:+.0f}°"
+                        f"  •  {view_names.get(geometry['view_mode'], '3D')}")
             vec_color = self.ACCENT
         else:
-            vec_line = "НАПРАВЛЕНИЕ ПОКА НЕ РАССЧИТАНО  •  СКОРОСТЬ И СЫРЫЕ КАНАЛЫ НИЖЕ"
+            self._draw_text(cx, cy, "НЕТ ВЕКТОРА", self.WARN, 8, "center", "bold")
+            vec_line = "НАПРАВЛЕНИЕ НЕ ДОСТУПНО  •  НУЖНА АКТУАЛЬНАЯ ТЕЛЕМЕТРИЯ"
             vec_color = self.WARN
-        self._draw_text(x + 12, y + 151, vec_line, vec_color, 6, "w", "bold")
+        self._draw_text(x + 12, y + 157, vec_line, vec_color, 6, "w", "bold")
 
         sample = self.latest_sample
         channels = [
@@ -2916,8 +3058,8 @@ class FlightVectorHUD:
         for i, (label, value, color) in enumerate(channels):
             left = x + 12 + i * (cell_w + cell_gap)
             shown = f"{value:+.3f} G" if value is not None else "— G"
-            self._draw_text(left, y + 169, f"{label}   {shown}", color, 6, "w", "bold")
-            bar_left, bar_right, bar_y = left + 2, left + cell_w - 3, y + 185
+            self._draw_text(left, y + 177, f"{label}   {shown}", color, 6, "w", "bold")
+            bar_left, bar_right, bar_y = left + 2, left + cell_w - 3, y + 193
             mid = (bar_left + bar_right) / 2
             c.create_line(bar_left, bar_y, bar_right, bar_y, fill="#23394c", width=5, capstyle=tk.ROUND)
             c.create_line(mid, bar_y - 5, mid, bar_y + 5, fill="#7891a7", width=1)
@@ -2927,25 +3069,32 @@ class FlightVectorHUD:
                 c.create_oval(endpoint - 3, bar_y - 3, endpoint + 3, bar_y + 3, fill=color, outline="")
 
         if sample is not None:
-            # Raw pointer values remain visible, so live response is inspectable
-            # without silently assuming angle units. DEG* is a converted view.
             attitude = attitude_readout(sample, self.settings.get("angles_degrees", False))
-            self._draw_text(x + 12, y + 214, attitude, "#c9b9ff", 6, "w", "bold")
+            self._draw_text(x + 12, y + 222, attitude, "#c9b9ff", 6, "w", "bold")
         else:
-            self._draw_text(x + 12, y + 214, "ATTITUDE   PITCH —   ROLL —   YAW —", self.MUTED, 7, "w")
+            self._draw_text(x + 12, y + 222, "ATTITUDE   PITCH —   ROLL —   YAW —", self.MUTED, 7, "w")
 
-    def _ship_display_name(self, raw):
-        names = {
-            "lakonminer": "TYPE-11 PROSPECTOR",
-            "type9": "TYPE-9 HEAVY",
-            "type9_military": "TYPE-9 HEAVY",
-            "anaconda": "ANACONDA",
-            "krait_mkii": "KRAIT MK II",
-            "mandalay": "MANDALAY",
-            "federation_corvette": "FEDERAL CORVETTE",
+    def _ship_display_name(self, ship_id):
+        """Convert Journal ship identifiers into compact cockpit labels."""
+        if not ship_id:
+            return "UNKNOWN SHIP"
+        key = str(ship_id).strip().lower()
+        known = {
             "imperialcourier": "IMPERIAL COURIER",
+            "type9_heavy": "TYPE-9 HEAVY",
+            "type10": "TYPE-10 DEFENDER",
+            "type11": "TYPE-11 PROSPECTOR",
+            "python_nx": "PYTHON MK II",
+            "python": "PYTHON",
+            "krait_mkii": "KRAIT MK II",
+            "ferdelance": "FER-DE-LANCE",
+            "federation_corvette": "FEDERAL CORVETTE",
+            "belugaliner": "BELUGA LINER",
+            "mandalay": "MANDALAY",
         }
-        return names.get(str(raw or "").lower(), str(raw or "SHIP DATA WAITING").upper())
+        if key in known:
+            return known[key]
+        return key.replace("_", " ").replace("-", " ").upper()
 
     def _draw_ship_panel(self, x, y, w, h, state):
         c = self.canvas
