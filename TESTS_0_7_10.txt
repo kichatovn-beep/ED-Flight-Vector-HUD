@@ -1,0 +1,19 @@
+ED Flight Vector HUD 0.7.10 — TEST REPORT
+
+Automated tests: 67/67 PASS
+- Full 0.7.9 regression suite retained.
+- Positive-Z oblique vectors preserve projected apex offset and cone volume rings.
+- Forward axial direction has three progressively tapered projected rings.
+- Positive-Z vertical/oblique vector moves apex according to local Y.
+- Renderer test verifies translucent base, ring/generator line work, and generator termination at the projected apex for positive-Z oblique motion.
+
+Python syntax compile: PASS
+Tkinter Canvas rendering smoke: PASS
+- Actual `_draw_vector_view` rendered in Linux/Xvfb.
+- Tested user screenshot vector: X=+1.4, Y=-133.9, Z=+70.7 m/s.
+- Render shows a tilted wireframe cone with three cross-section rings, longitudinal generators, translucent base, and offset apex.
+- Four-mode preview generated: +Z axial, +Z oblique, +X side, -Z apex.
+
+Live Windows / Elite Dangerous test: NOT PERFORMED in this environment. The patch addresses the render-branch defect observed in the user's 0.7.9 screenshot, but final confirmation requires the new Windows build in-game.
+
+No changes to velocity estimation, orientation matrix, calibration profiles, or telemetry offsets. Recalibration is not required.

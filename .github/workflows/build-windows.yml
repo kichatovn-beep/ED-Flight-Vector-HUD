@@ -1,4 +1,4 @@
-name: Build ED Flight Vector HUD 0.7.9 (Windows x64)
+name: Build ED Flight Vector HUD 0.7.10 (Windows x64)
 
 on:
   workflow_dispatch:
@@ -47,14 +47,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path release | Out-Null
           Copy-Item dist/ED_FlightVector_HUD.exe release/
           Copy-Item README_RU_EXE.md release/README_RU.txt
-          Copy-Item CHANGELOG_0_7_9_RU.md release/CHANGELOG_RU.txt
-          Copy-Item TESTS_0_7_9.txt release/TESTS_0_7_9.txt
-          Compress-Archive -Path release/* -DestinationPath ED_FlightVector_HUD_0_7_9_Windows_x64.zip -Force
+          Copy-Item CHANGELOG_0_7_10_RU.md release/CHANGELOG_RU.txt
+          Copy-Item TESTS_0_7_10.txt release/TESTS_0_7_10.txt
+          Compress-Archive -Path release/* -DestinationPath ED_FlightVector_HUD_0_7_10_Windows_x64.zip -Force
 
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
-          name: ED_FlightVector_HUD_0_7_9_Windows_x64
-          path: ED_FlightVector_HUD_0_7_9_Windows_x64.zip
+          name: ED_FlightVector_HUD_0_7_10_Windows_x64
+          path: ED_FlightVector_HUD_0_7_10_Windows_x64.zip
           if-no-files-found: error
           retention-days: 30

@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.9-3D-VELOCITY-CONE"
+APP_VERSION = "0.7.10-3D-CONE-VOLUME-FIX"
 ROTATION_MODEL_ID = "R_yaw_Y @ R_pitch_X @ R_roll_Z; body_to_world"
 BODY_FRAME_CONVENTION = "X=right;Y=up;Z=forward"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
@@ -852,8 +852,26 @@ def velocity_cone_geometry(vector, center=(0.0, 0.0), *, base_radius=18.0,
     base_points_2d = [project(point) for point in base_points_3d]
     apex_2d = project(apex_3d)
 
+    # Cross-section rings and generators make the cone volume visible from
+    # the forward (+Z) hemisphere too. A filled base disk alone looks like
+    # a flat circle and hides the apex offset whenever Z is positive.
+    ring_fractions = (0.25, 0.50, 0.75)
+    rings_3d = []
+    rings_2d = []
+    for fraction in ring_fractions:
+        ring_3d = [
+            [axis[i] * length * fraction + point[i] * (1.0 - fraction)
+             for i in range(3)]
+            for point in base_points_3d
+        ]
+        rings_3d.append(tuple(tuple(point) for point in ring_3d))
+        rings_2d.append(tuple(project(point) for point in ring_3d))
+    generator_indices = tuple(range(0, len(base_points_3d), max(1, len(base_points_3d) // 8)))
+
     # Visible side facets: camera is on the -Z side, so outward normals
-    # facing negative Z are the front-facing surfaces.
+    # facing negative Z are the front-facing surfaces. Wireframe rings and
+    # generators are drawn independently of this test, so the cone remains
+    # three-dimensional when its base faces the cockpit camera.
     faces = []
     for index in range(len(base_points_3d)):
         p1 = base_points_3d[index]
@@ -886,6 +904,10 @@ def velocity_cone_geometry(vector, center=(0.0, 0.0), *, base_radius=18.0,
         "magnitude": magnitude,
         "base_points_3d": tuple(tuple(point) for point in base_points_3d),
         "base_points_2d": tuple(base_points_2d),
+        "rings_3d": tuple(rings_3d),
+        "rings_2d": tuple(rings_2d),
+        "ring_fractions": ring_fractions,
+        "generator_indices": generator_indices,
         "apex_3d": tuple(apex_3d),
         "apex_2d": apex_2d,
         "faces": tuple(faces),
@@ -2998,41 +3020,52 @@ class FlightVectorHUD:
             base2 = geometry["base_points_2d"]
             apex2 = geometry["apex_2d"]
 
+            # The base is deliberately translucent/open: filling it as an
+            # opaque disk made every positive-Z vector look like a flat plane
+            # and completely hid the apex displacement for oblique motion.
             if geometry["base_visible"]:
-                # From the forward half-space the circular base occludes the tip.
                 flat = [coordinate for point in base2 for coordinate in point]
-                c.create_polygon(*flat, fill="#0c3948", outline="#5ce0b5", width=2)
-                c.create_oval(cx - 5, cy - 5, cx + 5, cy + 5,
-                              fill="#5ce0b5", outline="#d9fff3", width=1)
-            else:
-                # Side/rear view: draw only front-facing cone facets.
-                for face in geometry["faces"]:
-                    points = [coordinate for point in face["points"] for coordinate in point]
-                    normal_size = max(1e-9, _norm3(face["normal"]))
-                    nz = min(1.0, abs(face["normal"][2]) / normal_size)
-                    fill = "#12475a" if nz > 0.45 else "#0b2d40"
-                    c.create_polygon(*points, fill=fill, outline="#367d8b", width=1)
+                c.create_polygon(*flat, fill="#0c3948", stipple="gray25",
+                                 outline="", width=0)
 
-                # Base rim and a few generators make the volume readable at a glance.
-                for index in range(len(base2)):
-                    next_index = (index + 1) % len(base2)
-                    c.create_line(*base2[index], *base2[next_index],
-                                  fill="#62cdbb", width=1)
-                count = len(base2)
-                for fraction in (0, count // 4, count // 2, 3 * count // 4):
-                    c.create_line(*apex2, *base2[fraction],
-                                  fill="#5ce0b5", width=1)
-                if geometry["apex_visible"]:
-                    c.create_oval(apex2[0] - 4, apex2[1] - 4,
-                                  apex2[0] + 4, apex2[1] + 4,
-                                  fill="#5ce0b5", outline="#eafff8", width=1)
+            # Lightly shaded front-facing facets provide volume from side and
+            # rear views. They are supplemental; the wireframe below is always
+            # drawn, including when Z is positive.
+            for face in geometry["faces"]:
+                points = [coordinate for point in face["points"] for coordinate in point]
+                normal_size = max(1e-9, _norm3(face["normal"]))
+                nz = min(1.0, abs(face["normal"][2]) / normal_size)
+                fill = "#12475a" if nz > 0.45 else "#0b2d40"
+                c.create_polygon(*points, fill=fill, stipple="gray50",
+                                 outline="", width=0)
 
-            # Draw the base boundary last so it stays crisp over the facets.
-            if geometry["base_visible"]:
-                for index in range(len(base2)):
-                    next_index = (index + 1) % len(base2)
-                    c.create_line(*base2[index], *base2[next_index],
-                                  fill="#80f3d0", width=1)
+            # Draw three tapered cross-section rings along the cone. These
+            # rings shrink toward the apex and make depth obvious in the +Z
+            # base-on view instead of collapsing to a single ellipse.
+            ring_colors = ("#4ba99e", "#398b86", "#286d70")
+            for ring, ring_color in zip(geometry["rings_2d"], ring_colors):
+                flat_ring = [coordinate for point in ring for coordinate in point]
+                c.create_line(*flat_ring, fill=ring_color, width=1,
+                              smooth=True, splinesteps=24)
+
+            # Eight longitudinal generators expose the apex offset in every
+            # direction. In particular, positive Z with non-zero X/Y now
+            # visibly tilts the cone instead of showing a centered disk.
+            for index in geometry["generator_indices"]:
+                base_point = base2[index]
+                c.create_line(base_point[0], base_point[1], apex2[0], apex2[1],
+                              fill="#5ce0b5", width=1)
+
+            # Front rim, base center axis, and apex marker. The apex is always
+            # drawn at its projected position, not at the HUD center.
+            flat_base = [coordinate for point in base2 for coordinate in point]
+            c.create_line(*flat_base, fill="#80f3d0", width=2,
+                          smooth=True, splinesteps=24)
+            c.create_line(cx, cy, apex2[0], apex2[1],
+                          fill="#5ce0b5", width=1, dash=(2, 3))
+            c.create_oval(apex2[0] - 4, apex2[1] - 4,
+                          apex2[0] + 4, apex2[1] + 4,
+                          fill="#5ce0b5", outline="#eafff8", width=1)
 
             total = geometry["magnitude"]
             azimuth = math.degrees(math.atan2(vx, vz))
