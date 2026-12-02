@@ -31,7 +31,9 @@ import xml.etree.ElementTree as ET
 from ship_state import EliteFilesReader, ShipProfileManager
 
 APP_NAME = "ED Flight Vector HUD"
-APP_VERSION = "0.7.7-WINDOW-RENDER-FIX"
+APP_VERSION = "0.7.8-VECTOR-DIAGNOSTICS"
+ROTATION_MODEL_ID = "R_yaw_Y @ R_pitch_X @ R_roll_Z; body_to_world"
+BODY_FRAME_CONVENTION = "X=right;Y=up;Z=forward"
 # In a PyInstaller one-file build, resources are extracted to _MEIPASS,
 # while user settings must live beside the EXE and survive application restarts.
 if getattr(sys, "frozen", False):
@@ -738,9 +740,12 @@ def mat_transpose(m):
 def rotation_matrix(yaw: float, pitch: float, roll: float, degrees=False):
     """Body-to-world rotation for body axes X=right, Y=up, Z=forward.
 
-    Euler convention: yaw about +Y, pitch about +X, roll about +Z.
+    Assumed Euler composition: R_yaw(+Y) @ R_pitch(+X) @ R_roll(+Z),
+    i.e. roll about the nose axis is applied first, then pitch, then yaw.
     The source provides raw floats without a published unit annotation. The
-    current working default is radians; users can switch to degrees in Settings.
+    working default is radians; users can switch to degrees in Settings. The
+    raw fields are documented as orientation, but game sign/order are still
+    being validated against live X/Y/Z output captured by the diagnostics log.
     """
     if degrees:
         yaw, pitch, roll = map(math.radians, (yaw, pitch, roll))
@@ -751,6 +756,25 @@ def rotation_matrix(yaw: float, pitch: float, roll: float, degrees=False):
     rx = [[1.0, 0.0, 0.0], [0.0, cp, sp], [0.0, -sp, cp]]
     rz = [[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]]
     return mat_mul(mat_mul(ry, rx), rz)
+
+
+def matrix_determinant3(matrix):
+    """Return a 3x3 determinant; a valid rotation should have determinant +1."""
+    return (
+        matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+        - matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+        + matrix[0][2] * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0])
+    )
+
+
+def rotation_matrix_quality(matrix):
+    """Return orthogonality error and determinant for rotation diagnostics."""
+    gram = mat_mul(mat_transpose(matrix), matrix)
+    orthogonality_error = max(
+        abs(gram[row][col] - (1.0 if row == col else 0.0))
+        for row in range(3) for col in range(3)
+    )
+    return orthogonality_error, matrix_determinant3(matrix)
 
 
 def _norm3(v):
@@ -1028,6 +1052,10 @@ class VectorEstimator:
         self.direction_state = "КАЛИБРОВКА НЕ ВЫПОЛНЕНА"
         self.drift_pct = 0.0
         self.confidence = 0.0
+        self.last_diagnostics = {}
+        self.alignment_count = 0
+        self.alignment_timestamp = None
+        self.alignment_speed = None
 
     @staticmethod
     def _valid_profile(profile):
@@ -1073,6 +1101,10 @@ class VectorEstimator:
         self.direction_state = "КАЛИБРОВКА ГОТОВА" if self.v_world is not None else "НАПРАВЛЕНИЕ НЕ ИЗВЕСТНО • F10"
         self.drift_pct = 0.0
         self.confidence = 100.0 if self.v_world is not None else 0.0
+        if self.v_world is not None:
+            self.alignment_count += 1
+            self.alignment_timestamp = self.last_time
+            self.alignment_speed = self.last_speed
         return self.calibration is not None
 
     def reset(self):
@@ -1082,8 +1114,79 @@ class VectorEstimator:
         self.direction_state = "НАПРАВЛЕНИЕ НЕ ИЗВЕСТНО • F10"
         self.drift_pct = 0.0
         self.confidence = 0.0
+        self.last_diagnostics = {}
+        self.alignment_timestamp = None
+        self.alignment_speed = None
+
+    def _record_diagnostics(self, sample, *, previous_sample=None, dt=None, body_acceleration=None,
+                            world_acceleration=None, world_velocity_pre_constraint=None,
+                            predicted_speed=None, speed_scale=None, state=None):
+        """Capture every intermediate needed to audit world-to-body velocity math.
+
+        Euler angle rates are finite differences of the orientation channels. They
+        are diagnostics only, not a claim that these derivatives equal body angular
+        velocity for arbitrary combined-axis rotations.
+        """
+        matrix = rotation_matrix(sample.yaw, sample.pitch, sample.roll, self.angles_degrees)
+        orthogonality_error, determinant = rotation_matrix_quality(matrix)
+        world_velocity = list(self.v_world) if self.v_world is not None else None
+        local_velocity = (
+            mat_vec(mat_transpose(matrix), world_velocity)
+            if world_velocity is not None else None
+        )
+        p_deg, r_deg, y_deg = attitude_degrees(sample, self.angles_degrees)
+        angle_deltas = (None, None, None)
+        angle_rates = (None, None, None)
+        if previous_sample is not None and dt is not None and dt > 1e-6:
+            prev_p, prev_r, prev_y = attitude_degrees(previous_sample, self.angles_degrees)
+            angle_deltas = tuple(
+                (current - previous + 180.0) % 360.0 - 180.0
+                for current, previous in zip((p_deg, r_deg, y_deg), (prev_p, prev_r, prev_y))
+            )
+            angle_rates = tuple(value / dt for value in angle_deltas)
+        self.last_diagnostics = {
+            "sample_timestamp": float(sample.timestamp),
+            "dt_s": dt,
+            "rotation_unit": "degrees" if self.angles_degrees else "radians",
+            "rotation_model": ROTATION_MODEL_ID,
+            "body_frame_convention": BODY_FRAME_CONVENTION,
+            "pitch_deg": p_deg,
+            "roll_deg": r_deg,
+            "yaw_deg": y_deg,
+            "orientation_delta_pitch_deg": angle_deltas[0],
+            "orientation_delta_roll_deg": angle_deltas[1],
+            "orientation_delta_yaw_deg": angle_deltas[2],
+            "euler_coordinate_rate_pitch_deg_s": angle_rates[0],
+            "euler_coordinate_rate_roll_deg_s": angle_rates[1],
+            "euler_coordinate_rate_yaw_deg_s": angle_rates[2],
+            "rotation_matrix": matrix,
+            "matrix_orthogonality_error": orthogonality_error,
+            "matrix_determinant": determinant,
+            "body_acceleration": list(body_acceleration) if body_acceleration is not None else None,
+            "world_acceleration": list(world_acceleration) if world_acceleration is not None else None,
+            "world_velocity_pre_constraint": (
+                list(world_velocity_pre_constraint)
+                if world_velocity_pre_constraint is not None else None
+            ),
+            "predicted_speed_pre_constraint": predicted_speed,
+            "speed_constraint_scale": speed_scale,
+            "world_velocity": world_velocity,
+            "body_velocity": local_velocity,
+            "body_velocity_speed": _norm3(local_velocity) if local_velocity is not None else None,
+            "speed_magnitude_error_mps": (
+                abs(_norm3(local_velocity) - sample.speed) if local_velocity is not None else None
+            ),
+            "alignment_count": self.alignment_count,
+            "alignment_timestamp": self.alignment_timestamp,
+            "alignment_speed_mps": self.alignment_speed,
+            "estimator_state": state or self.direction_state,
+            "estimator_valid": bool(local_velocity is not None and self.calibrated),
+            "speed_fit_pct": self.confidence,
+            "speed_fit_error_pct_pre_constraint": self.drift_pct,
+        }
 
     def align_to_ship(self, sample: TelemetrySample | None):
+        """Set the current nose direction as the initial world-velocity direction."""
         if not self.calibrated or sample is None:
             self.reset()
             return False
@@ -1098,15 +1201,27 @@ class VectorEstimator:
         self.last_speed = sample.speed
         self.last_sample = sample
         self.confidence = 35.0 if sample.speed > 0.5 else 100.0
+        self.alignment_count += 1
+        self.alignment_timestamp = sample.timestamp
+        self.alignment_speed = sample.speed
+        self._record_diagnostics(sample, dt=0.0, state=self.direction_state)
         return True
 
     def update(self, sample: TelemetrySample):
-        speed = max(0.0, sample.speed)
+        """Integrate calibrated body acceleration in world space, then project to ship axes."""
+        speed = max(0.0, float(sample.speed))
         previous_sample = self.last_sample
+        dt = None
+        body_acceleration = None
+        world_acceleration = None
+        world_velocity_pre_constraint = list(self.v_world) if self.v_world is not None else None
+        predicted_speed = None
+        speed_scale = None
 
         if not self.calibrated:
             self.last_sample = sample
             self.last_speed = speed
+            self._record_diagnostics(sample, previous_sample=previous_sample, state="КАЛИБРОВКА НЕ ВЫПОЛНЕНА")
             return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                     "valid": False, "confidence": 0.0, "drift_pct": 0.0,
                     "state": "КАЛИБРОВКА НЕ ВЫПОЛНЕНА • CTRL+SHIFT+F12"}
@@ -1119,11 +1234,12 @@ class VectorEstimator:
             else:
                 self.last_sample = sample
                 self.last_speed = speed
+                self._record_diagnostics(sample, previous_sample=previous_sample, state="ВЕКТОР НЕ ИНИЦИАЛИЗИРОВАН")
                 return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": 0.0,
                         "state": "ВЕКТОР НЕ ИНИЦИАЛИЗИРОВАН • ВЫРОВНЯЙ НОС И НАЖМИ F10"}
 
-        now = sample.timestamp
+        now = float(sample.timestamp)
         dt = now - (self.last_time if self.last_time is not None else now)
         if dt < 0.0:
             self.v_world = None
@@ -1131,9 +1247,11 @@ class VectorEstimator:
             self.last_sample = sample
             self.last_speed = speed
             self.direction_state = "ВРЕМЯ ТЕЛЕМЕТРИИ СБРОШЕНО • НУЖНА ПОВТОРНАЯ ИНИЦИАЛИЗАЦИЯ"
+            self._record_diagnostics(sample, previous_sample=previous_sample, dt=dt, state=self.direction_state)
             return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                     "valid": False, "confidence": 0.0, "drift_pct": 0.0,
                     "state": self.direction_state}
+
         if dt > 0.30:
             if speed <= 0.5:
                 self.v_world = [0.0, 0.0, 0.0]
@@ -1144,38 +1262,46 @@ class VectorEstimator:
                 self.last_sample = sample
                 self.last_speed = speed
                 self.direction_state = "РАЗРЫВ ТЕЛЕМЕТРИИ • ВЫРОВНЯЙ НОС И НАЖМИ F10"
+                self._record_diagnostics(sample, previous_sample=previous_sample, dt=dt, state=self.direction_state)
                 return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": 0.0,
                         "state": self.direction_state}
         elif dt > 0.0:
             gains = self.calibration["gains_mps2_per_raw"]
+            body_acceleration = _local_acceleration(sample, gains)
             if previous_sample is None:
-                world_accel = _world_acceleration(sample, gains, self.angles_degrees)
+                world_acceleration = _world_acceleration(sample, gains, self.angles_degrees)
             else:
-                world_accel = _trapezoid_world_acceleration(
+                world_acceleration = _trapezoid_world_acceleration(
                     previous_sample, sample, gains, self.angles_degrees
                 )
             for axis in range(3):
-                self.v_world[axis] += world_accel[axis] * dt
+                self.v_world[axis] += world_acceleration[axis] * dt
 
+        world_velocity_pre_constraint = list(self.v_world)
+        predicted_speed = _norm3(world_velocity_pre_constraint)
         if speed <= 0.5:
             self.v_world = [0.0, 0.0, 0.0]
             self.drift_pct = 0.0
             self.confidence = 100.0
+            speed_scale = 0.0 if predicted_speed <= 1e-9 else 0.0
         else:
-            predicted_magnitude = _norm3(self.v_world)
-            self.drift_pct = abs(predicted_magnitude - speed) / max(speed, 1.0) * 100.0
+            self.drift_pct = abs(predicted_speed - speed) / max(speed, 1.0) * 100.0
             self.confidence = max(0.0, min(100.0, 100.0 - self.drift_pct * 2.0))
-            if predicted_magnitude > 1e-5:
-                scale = speed / predicted_magnitude
-                self.v_world = [component * scale for component in self.v_world]
+            if predicted_speed > 1e-5:
+                speed_scale = speed / predicted_speed
+                self.v_world = [component * speed_scale for component in world_velocity_pre_constraint]
             else:
-                # A scalar speed cannot reveal direction when integrated acceleration
-                # has not established a non-zero vector. Never invent a forward vector.
                 self.last_time = now
                 self.last_sample = sample
                 self.last_speed = speed
                 self.direction_state = "НАПРАВЛЕНИЕ НЕ ОПРЕДЕЛЕНО • ВЫРОВНЯЙ НОС И НАЖМИ F10"
+                self._record_diagnostics(
+                    sample, previous_sample=previous_sample, dt=dt, body_acceleration=body_acceleration,
+                    world_acceleration=world_acceleration,
+                    world_velocity_pre_constraint=world_velocity_pre_constraint,
+                    predicted_speed=predicted_speed, speed_scale=None, state=self.direction_state,
+                )
                 return {"speed": speed, "vector_speed": None, "surge": 0.0, "sway": 0.0, "heave": 0.0,
                         "valid": False, "confidence": 0.0, "drift_pct": self.drift_pct,
                         "state": self.direction_state}
@@ -1190,6 +1316,13 @@ class VectorEstimator:
             "НАПРАВЛЕНИЕ ПРИБЛИЗИТЕЛЬНО • МАЛЫЙ ВЕКТОР",
         ):
             self.direction_state = "ВЕКТОР РАССЧИТАН • МОДУЛЬ СВЕРЕН СО SPEED"
+        self._record_diagnostics(
+            sample, previous_sample=previous_sample, dt=dt, body_acceleration=body_acceleration,
+            world_acceleration=world_acceleration,
+            world_velocity_pre_constraint=world_velocity_pre_constraint,
+            predicted_speed=predicted_speed, speed_scale=speed_scale,
+            state=self.direction_state,
+        )
         return {
             "speed": speed,
             "vector_speed": _norm3(local_velocity),
@@ -1198,6 +1331,7 @@ class VectorEstimator:
             "surge": local_velocity[2],
             "valid": True,
             "confidence": self.confidence,
+            "speed_fit_pct": self.confidence,
             "drift_pct": self.drift_pct,
             "state": self.direction_state,
         }
@@ -1291,6 +1425,141 @@ class TelemetryCsvLogger:
             pass
 
 
+class VectorDiagnosticsCsvLogger:
+    """Record raw attitude, rotation matrix and both velocity coordinate frames."""
+
+    MATRIX_FIELDS = [f"r{row}{col}" for row in range(3) for col in range(3)]
+    VECTOR_FIELDS = [
+        "body_accel_x_mps2", "body_accel_y_mps2", "body_accel_z_mps2",
+        "world_accel_x_mps2", "world_accel_y_mps2", "world_accel_z_mps2",
+        "world_vx_pre_constraint_mps", "world_vy_pre_constraint_mps",
+        "world_vz_pre_constraint_mps", "world_vx_mps", "world_vy_mps", "world_vz_mps",
+        "body_vx_mps", "body_vy_mps", "body_vz_mps",
+    ]
+    FIELDS = [
+        "timestamp_local", "elapsed_s", "event", "sample_monotonic_s", "dt_s",
+        "source", "profile_identity", "rotation_unit", "rotation_model", "body_frame_convention",
+        "speed_mps", "sway_raw", "heave_raw", "surge_raw",
+        "pitch_raw", "roll_raw", "yaw_raw", "pitch_deg", "roll_deg", "yaw_deg",
+        "orientation_delta_pitch_deg", "orientation_delta_roll_deg", "orientation_delta_yaw_deg",
+        "euler_coordinate_rate_pitch_deg_s", "euler_coordinate_rate_roll_deg_s",
+        "euler_coordinate_rate_yaw_deg_s",
+        *MATRIX_FIELDS, "matrix_orthogonality_error", "matrix_determinant",
+        *VECTOR_FIELDS,
+        "predicted_speed_pre_constraint_mps", "speed_constraint_scale",
+        "body_velocity_speed_mps", "speed_magnitude_error_mps",
+        "speed_fit_error_pct_pre_constraint", "speed_fit_pct",
+        "alignment_count", "alignment_timestamp", "alignment_speed_mps",
+        "estimator_valid", "estimator_state", "cal_surge_forward", "cal_surge_reverse",
+        "cal_sway", "cal_heave", "queue_drop_count", "detail",
+    ]
+
+    def __init__(self, log_dir=None):
+        self.log_dir = Path(log_dir) if log_dir is not None else LOG_DIR
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.path = self.log_dir / f"vector_diagnostics_{stamp}_{os.getpid()}.csv"
+        self.started = time.monotonic()
+        self._last_flush = self.started
+        self.samples_written = 0
+        self._file = self.path.open("w", encoding="utf-8-sig", newline="")
+        self._writer = csv.DictWriter(self._file, fieldnames=self.FIELDS)
+        self._writer.writeheader()
+        self._file.flush()
+
+    @staticmethod
+    def _put_vector(row, field_names, vector):
+        for index, field_name in enumerate(field_names):
+            row[field_name] = (
+                f"{float(vector[index]):.8f}"
+                if isinstance(vector, (list, tuple)) and len(vector) == 3
+                and vector[index] is not None else ""
+            )
+
+    def write(self, event, sample=None, result=None, diagnostics=None,
+              estimator=None, profile_identity="", queue_drop_count=0, detail=""):
+        result = result or {}
+        diag = diagnostics or {}
+        row = {field: "" for field in self.FIELDS}
+        row.update({
+            "timestamp_local": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "elapsed_s": f"{time.monotonic() - self.started:.3f}",
+            "event": event,
+            "sample_monotonic_s": getattr(sample, "timestamp", "") if sample is not None else "",
+            "dt_s": diag.get("dt_s", ""),
+            "source": getattr(sample, "source", "") if sample is not None else "",
+            "profile_identity": profile_identity,
+            "rotation_unit": diag.get("rotation_unit", ""),
+            "rotation_model": diag.get("rotation_model", ROTATION_MODEL_ID),
+            "body_frame_convention": diag.get("body_frame_convention", BODY_FRAME_CONVENTION),
+            "speed_mps": getattr(sample, "speed", "") if sample is not None else "",
+            "sway_raw": getattr(sample, "sway", "") if sample is not None else "",
+            "heave_raw": getattr(sample, "heave", "") if sample is not None else "",
+            "surge_raw": getattr(sample, "surge", "") if sample is not None else "",
+            "pitch_raw": getattr(sample, "pitch", "") if sample is not None else "",
+            "roll_raw": getattr(sample, "roll", "") if sample is not None else "",
+            "yaw_raw": getattr(sample, "yaw", "") if sample is not None else "",
+            "pitch_deg": diag.get("pitch_deg", ""),
+            "roll_deg": diag.get("roll_deg", ""),
+            "yaw_deg": diag.get("yaw_deg", ""),
+            "orientation_delta_pitch_deg": diag.get("orientation_delta_pitch_deg", ""),
+            "orientation_delta_roll_deg": diag.get("orientation_delta_roll_deg", ""),
+            "orientation_delta_yaw_deg": diag.get("orientation_delta_yaw_deg", ""),
+            "euler_coordinate_rate_pitch_deg_s": diag.get("euler_coordinate_rate_pitch_deg_s", ""),
+            "euler_coordinate_rate_roll_deg_s": diag.get("euler_coordinate_rate_roll_deg_s", ""),
+            "euler_coordinate_rate_yaw_deg_s": diag.get("euler_coordinate_rate_yaw_deg_s", ""),
+            "matrix_orthogonality_error": diag.get("matrix_orthogonality_error", ""),
+            "matrix_determinant": diag.get("matrix_determinant", ""),
+            "predicted_speed_pre_constraint_mps": diag.get("predicted_speed_pre_constraint", ""),
+            "speed_constraint_scale": diag.get("speed_constraint_scale", ""),
+            "body_velocity_speed_mps": diag.get("body_velocity_speed", ""),
+            "speed_magnitude_error_mps": diag.get("speed_magnitude_error_mps", ""),
+            "speed_fit_error_pct_pre_constraint": diag.get("speed_fit_error_pct_pre_constraint", ""),
+            "speed_fit_pct": result.get("speed_fit_pct", diag.get("speed_fit_pct", "")),
+            "alignment_count": diag.get("alignment_count", ""),
+            "alignment_timestamp": diag.get("alignment_timestamp", ""),
+            "alignment_speed_mps": diag.get("alignment_speed_mps", ""),
+            "estimator_valid": result.get("valid", diag.get("estimator_valid", "")),
+            "estimator_state": result.get("state", diag.get("estimator_state", "")),
+            "queue_drop_count": queue_drop_count,
+            "detail": detail,
+        })
+        matrix = diag.get("rotation_matrix")
+        if isinstance(matrix, (list, tuple)) and len(matrix) == 3:
+            for r in range(3):
+                for c in range(3):
+                    row[f"r{r}{c}"] = f"{float(matrix[r][c]):.10f}"
+        self._put_vector(row, ("body_accel_x_mps2", "body_accel_y_mps2", "body_accel_z_mps2"),
+                         diag.get("body_acceleration"))
+        self._put_vector(row, ("world_accel_x_mps2", "world_accel_y_mps2", "world_accel_z_mps2"),
+                         diag.get("world_acceleration"))
+        self._put_vector(row, ("world_vx_pre_constraint_mps", "world_vy_pre_constraint_mps", "world_vz_pre_constraint_mps"),
+                         diag.get("world_velocity_pre_constraint"))
+        self._put_vector(row, ("world_vx_mps", "world_vy_mps", "world_vz_mps"),
+                         diag.get("world_velocity"))
+        self._put_vector(row, ("body_vx_mps", "body_vy_mps", "body_vz_mps"),
+                         diag.get("body_velocity"))
+        gains = estimator.calibration.get("gains_mps2_per_raw", {}) if estimator and estimator.calibrated else {}
+        row["cal_surge_forward"] = gains.get("surge_forward", "")
+        row["cal_surge_reverse"] = gains.get("surge_reverse", "")
+        row["cal_sway"] = gains.get("sway_symmetric", "")
+        row["cal_heave"] = gains.get("heave_symmetric", "")
+        self._writer.writerow(row)
+        if event == "SAMPLE":
+            self.samples_written += 1
+        now = time.monotonic()
+        if now - self._last_flush >= 0.5 or event != "SAMPLE":
+            self._file.flush()
+            self._last_flush = now
+
+    def close(self):
+        try:
+            self._file.flush()
+            self._file.close()
+        except Exception:
+            pass
+
+
 def format_ship_context_debug(state):
     if not state:
         return ["Ship state: unavailable"]
@@ -1307,7 +1576,7 @@ def format_ship_context_debug(state):
         f"  Current mass estimate: {state.get('current_mass_t')!r} t",
         f"  SYS/ENG/WEP pips: {state.get('sys_pips')!r} / {state.get('eng_pips')!r} / {state.get('wep_pips')!r}",
         f"  Heading: {state.get('heading_deg')!r}",
-        "  Pointer attitude: raw P/R/Y floats; Settings selects radians (default) or degrees",
+        "  Pointer attitude: P/R/Y orientation floats; radians default; assumed Euler transform is recorded",
         f"  Mobility fingerprint: {state.get('mobility_fingerprint') or '—'}",
         f"  Profile key: {state.get('profile_identity') or '—'}",
         f"  Main engines: {json.dumps(engine, ensure_ascii=False)}",
@@ -1320,7 +1589,10 @@ def format_ship_context_debug(state):
 class TelemetryWorker(threading.Thread):
     def __init__(self, offsets, poll_hz=30, demo=False, state_reader=None):
         super().__init__(daemon=True)
-        self.queue = queue.Queue(maxsize=2)
+        # Keep a short backlog instead of overwriting old samples. The vector
+        # integrator must process the time sequence, not only the newest frame.
+        self.queue = queue.Queue(maxsize=512)
+        self.queue_drop_count = 0
         self.stop_event = threading.Event()
         self.poll_hz = max(5, min(60, int(poll_hz)))
         self.demo = demo
@@ -1430,15 +1702,19 @@ class TelemetryWorker(threading.Thread):
         self.stop_event.set()
 
     def _put_latest(self, item):
-        try:
-            while True:
-                self.queue.get_nowait()
-        except queue.Empty:
-            pass
+        """Enqueue in order; drop only the oldest item if the safety bound is hit."""
         try:
             self.queue.put_nowait(item)
         except queue.Full:
-            pass
+            try:
+                self.queue.get_nowait()
+                self.queue_drop_count += 1
+            except queue.Empty:
+                pass
+            try:
+                self.queue.put_nowait(item)
+            except queue.Full:
+                self.queue_drop_count += 1
 
     def run(self):
         started = time.monotonic()
@@ -1743,6 +2019,17 @@ class FlightVectorHUD:
             self.estimator.set_calibration(demo_profile)
         self.worker = TelemetryWorker(self.offsets, self.settings["poll_hz"], demo=demo,
                                       state_reader=self.ship_state_reader)
+        self.vector_diagnostics_logger = None
+        self.vector_diagnostics_error = ""
+        try:
+            self.vector_diagnostics_logger = VectorDiagnosticsCsvLogger()
+            self.vector_diagnostics_logger.write(
+                "APP_START", estimator=self.estimator,
+                profile_identity=self.active_profile_identity,
+                detail=f"{APP_NAME} {APP_VERSION}; rotation model=body XYZ, yaw-pitch-roll",
+            )
+        except Exception as exc:
+            self.vector_diagnostics_error = f"{type(exc).__name__}: {exc}"
 
         if os.name == "nt":
             # Set the shell grouping identity before Tk creates the top-level HWND.
@@ -2042,6 +2329,18 @@ class FlightVectorHUD:
                     f"local_xyz=({self.latest_vector.get('sway')}, {self.latest_vector.get('heave')}, "
                     f"{self.latest_vector.get('surge')})"),
         )
+        vector_logger = getattr(self, "vector_diagnostics_logger", None)
+        if vector_logger is not None:
+            try:
+                vector_logger.write(
+                    "ALIGNMENT", sample, self.latest_vector,
+                    self.estimator.last_diagnostics, self.estimator,
+                    profile_identity=self.active_profile_identity,
+                    queue_drop_count=self.worker.queue_drop_count,
+                    detail="Manual Ctrl+Shift+F10 accepted; nose direction used as initial velocity direction",
+                )
+            except Exception as exc:
+                self.vector_diagnostics_error = f"{type(exc).__name__}: {exc}"
         self._show_toast(
             "НАЧАЛЬНЫЙ ВЕКТОР РАССЧИТАН",
             f"Привязка выполнена по свежему образцу: скорость {sample_speed:.1f} м/с. Теперь X/Y/Z будут изменяться при вращении и изменении дрейфа.",
@@ -2363,12 +2662,28 @@ class FlightVectorHUD:
                     except Exception as exc:
                         self.ui_error = f"VECTOR UPDATE • {type(exc).__name__}: {exc}"
                         self.ui_last_error_time = tick
+                        self.estimator.last_diagnostics = {
+                            "sample_timestamp": float(sample.timestamp),
+                            "rotation_unit": "degrees" if self.estimator.angles_degrees else "radians",
+                            "estimator_state": f"CALCULATION ERROR: {type(exc).__name__}: {exc}",
+                            "estimator_valid": False,
+                        }
                         self.latest_vector = {
                             "speed": sample.speed, "vector_speed": None,
                             "surge": 0.0, "sway": 0.0, "heave": 0.0,
                             "valid": False, "confidence": 0.0, "drift_pct": 0.0,
                             "state": "ОШИБКА РАСЧЁТА ВЕКТОРА",
                         }
+                    if getattr(self, "vector_diagnostics_logger", None) is not None:
+                        try:
+                            self.vector_diagnostics_logger.write(
+                                "SAMPLE", sample, self.latest_vector,
+                                self.estimator.last_diagnostics, self.estimator,
+                                profile_identity=self.active_profile_identity,
+                                queue_drop_count=self.worker.queue_drop_count,
+                            )
+                        except Exception as exc:
+                            self.vector_diagnostics_error = f"{type(exc).__name__}: {exc}"
                 else:
                     # Keep last raw sample on temporary read failures so the user can
                     # inspect its values; the age/STALE badge will show it is not live.
@@ -2408,11 +2723,21 @@ class FlightVectorHUD:
                         f"Worker alive: {self.worker.is_alive()}",
                         f"Worker samples: {self.worker.sample_count}",
                         f"Worker loops: {self.worker.iteration_count}",
+                        f"Worker queue depth: {self.worker.queue.qsize()}",
+                        f"Worker queue dropped items: {self.worker.queue_drop_count}",
                         f"Worker changed values: {self.worker.value_change_count}",
                         f"Changed channels: {json.dumps(self.worker.channel_change_counts, ensure_ascii=False)}",
                         f"Last sample age: {age:.3f}s" if age is not None else "Last sample age: none",
                         f"Worker error: {self.worker.last_worker_error or 'none'}",
                         f"Connection: {self.status}",
+                        f"Vector diagnostics CSV: {self.vector_diagnostics_logger.path if self.vector_diagnostics_logger else self.vector_diagnostics_error or 'not available'}",
+                        f"Vector diagnostics rows: {self.vector_diagnostics_logger.samples_written if self.vector_diagnostics_logger else 0}",
+                        f"Estimator world velocity: {getattr(self.estimator, 'v_world', None)}",
+                        f"Estimator body velocity: {self.estimator.last_diagnostics.get('body_velocity')}",
+                        f"Estimator orientation deg P/R/Y: ({self.estimator.last_diagnostics.get('pitch_deg')}, {self.estimator.last_diagnostics.get('roll_deg')}, {self.estimator.last_diagnostics.get('yaw_deg')})",
+                        f"Estimator orientation delta deg P/R/Y: ({self.estimator.last_diagnostics.get('orientation_delta_pitch_deg')}, {self.estimator.last_diagnostics.get('orientation_delta_roll_deg')}, {self.estimator.last_diagnostics.get('orientation_delta_yaw_deg')})",
+                        f"Rotation model: {ROTATION_MODEL_ID}",
+                        f"Body axes: {BODY_FRAME_CONVENTION}",
                     ]) + "\n", encoding="utf-8")
                 except Exception:
                     pass
@@ -2756,7 +3081,9 @@ class FlightVectorHUD:
         elif not vector_valid:
             vector_status = "ПРОФИЛЬ ЕСТЬ  •  НАЖМИ CTRL+SHIFT+F10 ДЛЯ ПРИВЯЗКИ"
         else:
-            vector_status = f"ВЕКТОР ACTIVE  •  CONFIDENCE {self.latest_vector.get('confidence', 0):.0f}%"
+            # This percentage checks scalar-speed consistency only. It is not a
+            # confidence score for the direction or Euler-axis convention.
+            vector_status = f"ВЕКТОР ACTIVE  •  SPEED FIT {self.latest_vector.get('speed_fit_pct', self.latest_vector.get('confidence', 0)):.0f}%"
         speed_line = (f"GAME {speed:.1f} m/s  •  VECTOR {vector_speed:.1f} m/s" if speed is not None and vector_speed is not None
                       else (f"GAME {speed:.1f} m/s  •  VECTOR —" if speed is not None else "GAME —  •  VECTOR —"))
         self._draw_text(780, 26, f"{vector_status[:39]}   |   {speed_line}", self.TEXT, 6, "e", "bold")
@@ -3016,6 +3343,8 @@ class FlightVectorHUD:
         self.settings["click_through"] = bool(restore_click) if restore_click is not None else self.click_through
         save_json(SETTINGS_FILE, self.settings)
         self.worker.stop()
+        if getattr(self, "vector_diagnostics_logger", None) is not None:
+            self.vector_diagnostics_logger.close()
         self._hotkey_stop.set()
         if os.name == "nt" and self.hotkey_thread_id:
             try:

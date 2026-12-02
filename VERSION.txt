@@ -1,12 +1,7 @@
 ED Flight Vector HUD
-Version: 0.7.7-WINDOW-RENDER-FIX
+Version: 0.7.8-VECTOR-DIAGNOSTICS
 Build target: Windows 10/11 x64
 Telemetry source: read-only EliteDangerous64.exe process memory + local Journal/Status files
 
-0.7.7 fixes the Win32 window-style path used by 0.7.6: every API signature is
-explicitly declared, 64-bit HWND values are preserved, SWP_FRAMECHANGED is applied,
-and layered opacity is set with SetLayeredWindowAttributes. Window opacity is
-validated and clamped to 0.70–1.00. The initial HUD frame is drawn immediately.
-
-0.7.6 taskbar button/AppUserModelID integration and 0.7.5 mutex single-instance
-control are retained.
+0.7.8 records per-sample vector math, Euler-angle deltas/rates, matrix convention, and both world/body velocity frames.
+This remains a diagnostic build: exact game Euler order/signs require validation against live in-game data.

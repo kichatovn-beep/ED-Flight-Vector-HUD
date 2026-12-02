@@ -17,3 +17,5 @@ release/
 Thumbs.db
 
 ui_loop_debug.txt
+
+vector_diagnostics_*.csv

@@ -1,0 +1,23 @@
+ED Flight Vector HUD 0.7.8 — TEST REPORT
+
+Automated tests: 51/51 PASS
+- alignment guard and live sample freshness
+- single-instance mutex / PyInstaller one-file startup regression
+- worker recovery and ordered telemetry queue
+- ship profile isolation and Journal/Status parsing
+- taskbar/window behavior guards
+- calibration and vector estimator regressions
+- yaw/pitch/roll transformations and body/world projections
+- rotation matrix orthogonality and determinant
+- Euler-angle finite-difference diagnostics, including wrap across ±180°
+- vector diagnostics CSV output
+
+Static checks: python -m py_compile ed_flightvector_hud.py ship_state.py tests/*.py — PASS
+
+GUI smoke test: Tkinter demo started under Linux Xvfb; it remained responsive until the external 4-second timeout. The generated synthetic demo diagnostics CSV contained 75 SAMPLE rows plus APP_START, with body X/Y/Z, 3x3 matrix, and determinant recorded. Example observed UI rate was approximately 25–30 Hz.
+
+Important limitations:
+- This environment does not run Elite Dangerous or Windows Explorer.
+- Windows taskbar integration and live process-memory reading were not re-tested here.
+- Euler signs/order are not declared proven. The new CSV records the exact transform and intermediates needed to validate them on the user's next live run.
+- No prebuilt Windows EXE is included; GitHub Actions builds it from source.
